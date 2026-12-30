@@ -1,8 +1,9 @@
 import random
+import re
 import sqlite3
 import unittest
 from dataclasses import replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
 import h3
@@ -28,7 +29,7 @@ def listing(ppsm=100_000.0, *, ptype=1, tx=1, area=30.0, age=10, closed_age=None
         transaction_type_id=tx,
         price=ppsm * area,
         area_sqm=area,
-        first_listed=days_ago(age),
+        first_listed_at=noon(age),
         closed=None if closed_age is None else days_ago(closed_age),
         price_cut=price_cut,
         lat=point[0],
@@ -50,6 +51,8 @@ def stats(listings, **kwargs):
 
 
 class FakeCursor:
+    rowcount = 0
+
     def __init__(self, conn):
         self.conn = conn
         self.result = []
@@ -81,6 +84,95 @@ class FakeConn:
 
     def commit(self):
         self.log.append(("commit", None, None))
+
+
+class StatsCursor(FakeCursor):
+    def execute(self, sql, params=None):
+        super().execute(sql, params)
+        if "public.micro_zone_stats" in sql:
+            self.rowcount = self.conn.run_stats(sql, [params])
+
+    def executemany(self, sql, params):
+        params = list(params)
+        super().executemany(sql, params)
+        if "public.micro_zone_stats" in sql:
+            self.rowcount = self.conn.run_stats(sql, params)
+
+
+class StatsDbConn(FakeConn):
+    """A FakeConn whose `micro_zone_stats` statements really run, on SQLite."""
+
+    KEY = ("zone_id", "property_type_id", "transaction_type_id", "stat_month")
+
+    def __init__(self):
+        super().__init__(lambda sql, params: self.listings(sql))
+        self.listing_rows = []
+        self.db = sqlite3.connect(":memory:")
+        self.db.create_function("NOW", 0, lambda: "now")
+        self.db.execute("ATTACH ':memory:' AS public")
+        self.db.execute(
+            f"CREATE TABLE public.micro_zone_stats ({', '.join(mz.STAT_COLUMNS)}, computed_at, "
+            f"PRIMARY KEY ({', '.join(self.KEY)}))"
+        )
+
+    def listings(self, sql):
+        return self.listing_rows if "FROM public.listings" in sql else []
+
+    def cursor(self):
+        return StatsCursor(self)
+
+    def commit(self):
+        super().commit()
+        self.db.commit()
+
+    def run_stats(self, sql, params):
+        # SQLite has no unnest(): load its arrays into a table under the same alias.
+        arrays = re.search(r"unnest\((.*?)\)\s+AS k\((.*?)\)", sql, re.S)
+        if arrays:
+            names = re.findall(r"%\((\w+)\)s", arrays[1])
+            self.db.execute(f"CREATE TEMP TABLE IF NOT EXISTS new_keys ({arrays[2]})")
+            self.db.execute("DELETE FROM new_keys")
+            self.db.executemany(
+                f"INSERT INTO new_keys VALUES ({', '.join('?' * len(names))})",
+                zip(*(params[0][name] for name in names)),
+            )
+            sql = sql[:arrays.start()] + "new_keys AS k" + sql[arrays.end():]
+        sql = re.sub(r"%\((\w+)\)s", r":\1", re.sub(r"::\w+(\[\])?", "", sql))
+        bound = [{k: v.isoformat() if isinstance(v, date) else v for k, v in p.items()}
+                 for p in params]
+        return self.db.executemany(sql, bound).rowcount
+
+    def seed(self, zone_id, ptype=1, tx=1, month="2026-12-01", botmgr=0):
+        self.db.execute(
+            f"INSERT INTO public.micro_zone_stats ({', '.join(self.KEY)}, botmgr_sample_size) "
+            "VALUES (?, ?, ?, ?, ?)", (zone_id, ptype, tx, month, botmgr))
+        self.db.commit()
+
+    def keys(self):
+        return set(self.db.execute(
+            f"SELECT {', '.join(self.KEY)} FROM public.micro_zone_stats"))
+
+
+def db_row(listed, ppsm=100_000, *, area=30, status="active", ptype=1, point=POINT_A,
+           sub=100101, district=1001):
+    """One row of the listings query."""
+    return (ptype, 1, Decimal(ppsm * area), Decimal(area), status, listed, None, False, None,
+            point[0], point[1], sub, district, 10)
+
+
+def noon(age):
+    return datetime.combine(days_ago(age), time(12), mz.BANGKOK)
+
+
+def written_stats(rows):
+    """(zone_id, property_type_id, transaction_type_id) -> the row `run_batch` upserts."""
+    conn = FakeConn(lambda sql, params: rows if "FROM public.listings" in sql else [])
+    mz.run_batch(conn, AS_OF)
+    return {(r["zone_id"], r["property_type_id"], r["transaction_type_id"]): r
+            for kind, sql, params in conn.log
+            if kind == "executemany" and "INSERT INTO public.micro_zone_stats" in sql
+            for r in params}
+
 
 
 class BackfillTests(unittest.TestCase):
@@ -170,6 +262,14 @@ class BoundsAndTrimTests(unittest.TestCase):
         bulk = [listing(1_000, ptype=3, area=200, point=POINT_B) for _ in range(500)]
         _, out = stats(child + bulk)
         self.assertEqual(out[(cell(POINT_A, 7), 3, 1)]["sample_size"], 0)
+
+
+class SalePriceFloorTests(unittest.TestCase):
+    def test_a_sale_of_exactly_100_000_counts_and_one_baht_less_does_not(self):
+        # Land at 200 per sqm is well inside its own area and price-per-sqm bounds.
+        edge = listing(ppsm=200, ptype=3, area=500)
+        self.assertTrue(mz.within_bounds(edge))
+        self.assertFalse(mz.within_bounds(replace(edge, price=99_999)))
 
 
 class ShrinkageTests(unittest.TestCase):
@@ -391,6 +491,147 @@ class PriceCutQueryTests(unittest.TestCase):
         found = db.execute(f"SELECT l.id, {self.exists_clause()} FROM l",
                            {"since": since.isoformat()})
         self.assertEqual({i for i, cut in found if cut}, {"cut", "cut on the first day"})
+
+
+class StatusFilterTests(unittest.TestCase):
+    """Which listings count is decided in SQL, so run that WHERE clause itself (on SQLite)."""
+
+    def test_only_active_and_closed_listings_are_read(self):
+        where = mz._LISTINGS_SELECT[mz._LISTINGS_SELECT.rindex("WHERE p."):]
+        where = where.replace("extensions.ST_IsEmpty", "ST_IsEmpty")
+        where = re.sub(r"%\((\w+)\)s", r":\1", where)
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.create_function("ST_IsEmpty", 1, lambda geom: False)
+        db.execute("CREATE TABLE p (location_geom, property_type_id)")
+        db.execute("INSERT INTO p VALUES ('point', 1)")
+        db.execute("CREATE TABLE l (status, transaction_type_id, first_listed_at, closed_at)")
+        for status in ("active", "pending", "closed", "draft", "expired"):
+            db.execute("INSERT INTO l VALUES (?, 1, '2026-12-01', '2026-12-02')", (status,))
+
+        found = db.execute(f"SELECT l.status FROM l, p {where}",
+                           {"since": "2026-06-28", "until": "2026-12-29"})
+        self.assertEqual({status for (status,) in found}, {"active", "closed"})
+
+
+class LastSampleTests(unittest.TestCase):
+    KEY = (cell(POINT_A, 9), 1, 1)
+
+    def test_every_row_records_its_newest_filtered_sample(self):
+        newest = datetime(2026, 12, 20, 3, 4, 5, tzinfo=timezone.utc)
+        rows = [db_row(noon(40)), db_row(newest), db_row(noon(20))]
+        rows.append(db_row(noon(1), ppsm=600_000, area=900))  # over the price bound
+        out = written_stats(rows)
+        self.assertEqual(len(out), 5)
+        for row in out.values():
+            self.assertEqual(row["last_sample_at"], newest)
+        sql = " ".join(mz._STATS_UPSERT.split())
+        self.assertIn("momentum_status, last_sample_at)", sql)
+        self.assertIn("%(last_sample_at)s", sql)
+        self.assertIn("last_sample_at = EXCLUDED.last_sample_at", sql)
+
+    def test_a_trimmed_outlier_neither_dates_nor_freshens_the_row(self):
+        rows = [db_row(noon(100 + i), ppsm=100_000 + i * 100) for i in range(40)]
+        rows.append(db_row(noon(1), ppsm=900_000))  # outside the parent's P5-P95
+        row = written_stats(rows)[self.KEY]
+        self.assertGreaterEqual(row["effective_sample_size"], 30)
+        self.assertEqual(row["last_sample_at"], noon(102))  # 100 and 101 are the low tail
+        self.assertEqual(row["quality_grade"], "C")
+
+    def test_90_day_downgrade_reads_the_bangkok_date_of_last_sample_at(self):
+        def grade(hour):
+            listed = datetime.combine(days_ago(91), time(hour, 30), timezone.utc)
+            return written_stats([db_row(listed) for _ in range(30)])[self.KEY]["quality_grade"]
+
+        self.assertEqual(grade(17), "A")  # 00:30 in Bangkok, 90 days before the run
+        self.assertEqual(grade(16), "C")  # 23:30 in Bangkok, 91 days before the run
+
+    def test_no_dated_sample_is_null_and_never_recent(self):
+        # The child's samples all fall outside its parent's P5-P95, so none are left.
+        land = dict(ptype=3, sub=100101, district=1001)
+        rows = [db_row(noon(10), 9_000, area=100, **land) for _ in range(20)]
+        rows += [db_row(noon(10), 1_000, area=200, point=POINT_B, **land) for _ in range(500)]
+        row = written_stats(rows)[(cell(POINT_A, 7), 3, 1)]
+        self.assertEqual(row["sample_size"], 0)
+        self.assertIsNone(row["last_sample_at"])
+        self.assertFalse(mz.has_new_sample(None, AS_OF))
+
+
+class StaleRowTests(unittest.TestCase):
+    def setUp(self):
+        self.conn = StatsDbConn()
+        self.addCleanup(self.conn.db.close)
+        self.here = [db_row(noon(10)) for _ in range(3)]
+        self.there = [db_row(noon(10), point=POINT_B, sub=200202, district=2002)
+                      for _ in range(3)]
+
+    def run_with(self, rows):
+        self.conn.listing_rows = rows
+        mz.run_batch(self.conn, AS_OF)
+
+    def test_rerun_deletes_the_months_rows_that_left_the_result(self):
+        self.run_with(self.here + self.there)
+        before = self.conn.keys()
+        zone = cell(POINT_A, 9)
+        self.conn.seed(zone, tx=2)  # same zone, transaction type that is gone
+        self.conn.seed(zone, ptype=2)  # same zone, property type that is gone
+        kept = {("h3_9:old", 1, 1, "2026-11-01"), ("h3_9:posts", 1, 1, "2026-12-01")}
+        self.conn.seed("h3_9:old", month="2026-11-01")
+        self.conn.seed("h3_9:posts", botmgr=2)  # built from posts, which this run cannot see
+
+        self.run_with(self.here)
+
+        gone = {k for k in before if k[0] == cell(POINT_B, 9)}
+        self.assertTrue(gone)
+        expected = {(zone_id, ptype, tx, "2026-12-01")
+                    for zone_id, ptype, tx in written_stats(self.here)}
+        self.assertEqual(self.conn.keys(), expected | kept)
+
+    def test_an_empty_result_keeps_the_month(self):
+        self.run_with(self.here)
+        before = self.conn.keys()
+        self.assertTrue(before)
+        for rows in ([], self.here[:2]):  # nothing read; too little read to write a row
+            with self.subTest(listings=len(rows)):
+                self.run_with(rows)
+                self.assertEqual(self.conn.keys(), before)
+
+    def test_a_failed_read_writes_and_deletes_nothing(self):
+        self.run_with(self.here)
+        before = self.conn.keys()
+        self.conn.log.clear()
+
+        def fail(sql):
+            if "FROM public.listings" in sql:
+                raise RuntimeError("read failed")
+            return []
+
+        self.conn.listings = fail
+        with self.assertRaises(RuntimeError):
+            mz.run_batch(self.conn, AS_OF)
+        self.assertEqual(self.conn.keys(), before)
+        self.assertFalse([sql for _, sql, _ in self.conn.log
+                          if sql and "public.micro_zone_stats" in sql])
+
+    def test_delete_and_upsert_are_one_transaction(self):
+        self.run_with(self.here + self.there)
+        before = self.conn.keys()
+        run_stats = self.conn.run_stats
+
+        def fail_on_delete(sql, params):
+            if "DELETE" in sql:
+                raise RuntimeError("delete failed")
+            return run_stats(sql, params)
+
+        self.conn.run_stats = fail_on_delete
+        self.conn.log.clear()
+        with self.assertRaises(RuntimeError):
+            self.run_with(self.here + [db_row(noon(10), ptype=2, area=100) for _ in range(3)])
+        first_write = next(i for i, (_, sql, _) in enumerate(self.conn.log)
+                           if sql and "INSERT INTO public.micro_zone" in sql)
+        self.assertNotIn("commit", [kind for kind, _, _ in self.conn.log[first_write:]])
+        self.conn.db.rollback()  # what psycopg's `with connect()` does on an error
+        self.assertEqual(self.conn.keys(), before)
 
 
 class RunTests(unittest.TestCase):

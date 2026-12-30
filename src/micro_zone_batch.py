@@ -56,7 +56,8 @@ STAT_COLUMNS = (
     "raw_median_ppsm shrunk_median_ppsm mad_ppsm p10_ppsm p25_ppsm p75_ppsm p90_ppsm "
     "sample_size propplus_sample_size botmgr_sample_size effective_sample_size "
     "shrinkage_weight shrinkage_k list_to_close_ratio ratio_source calibrated_ppsm "
-    "dom_median_days price_cut_rate absorption_rate quality_grade momentum_status"
+    "dom_median_days price_cut_rate absorption_rate quality_grade momentum_status "
+    "last_sample_at"
 ).split()
 
 
@@ -66,7 +67,7 @@ class Listing:
     transaction_type_id: int
     price: float
     area_sqm: float | None
-    first_listed: date
+    first_listed_at: datetime  # timezone-aware
     closed: date | None  # None = still on the market
     price_cut: bool
     lat: float
@@ -75,6 +76,10 @@ class Listing:
     subdistrict_code: int | None
     district_code: int | None
     province_code: int | None
+
+    @property
+    def first_listed(self) -> date:
+        return _local_date(self.first_listed_at)
 
     @property
     def ppsm(self) -> float:
@@ -103,6 +108,10 @@ def shrink(n: float, raw: float | None, parent: float | None, k: float) -> tuple
         return 0.0, parent
     weight = n / (n + k)
     return weight, raw if parent is None else weight * raw + (1 - weight) * parent
+
+
+def has_new_sample(last_sample_at: datetime | None, as_of: date) -> bool:
+    return last_sample_at is not None and (as_of - _local_date(last_sample_at)).days <= 90
 
 
 def quality_grade(n: float, mad: float | None, raw: float | None, has_new_sample: bool) -> str:
@@ -288,6 +297,7 @@ def compute(
 
         dom, price_cut_rate, absorption = lifecycle(on_market[key], as_of)
         ratio = LIST_TO_CLOSE_RATIO[property_type_id]
+        last_sample_at = max((x.first_listed_at for x in found), default=None)
         values = (
             zone_id, property_type_id, transaction_type_id, as_of.replace(day=1),
             raw, _money(estimate), mad,
@@ -295,12 +305,13 @@ def compute(
             n, n, 0, n,
             _ratio(weight), shrinkage_k, ratio, "default",
             _money(estimate * ratio), _money(dom), _ratio(price_cut_rate), _ratio(absorption),
-            quality_grade(n, mad, raw, any((as_of - x.first_listed).days <= 90 for x in found)),
+            quality_grade(n, mad, raw, has_new_sample(last_sample_at, as_of)),
             momentum(
                 [x.ppsm for x in found if x.first_listed >= recent_from],
                 [x.ppsm for x in found if previous_from <= x.first_listed < recent_from],
                 price_cut_rate,
             ),
+            last_sample_at,
         )
         rows.append(dict(zip(STAT_COLUMNS, values)))
     return zones, rows
@@ -386,7 +397,7 @@ def to_listing(row: tuple) -> Listing:
     return Listing(
         property_type_id, transaction_type_id, float(price),
         None if area is None else float(area),
-        _local_date(first_listed_at), closed, price_cut, lat, lng,
+        first_listed_at, closed, price_cut, lat, lng,
         None if project_id is None else str(project_id), sub, district, province,
     )
 
@@ -460,6 +471,32 @@ _STATS_UPSERT = f"""
     ON CONFLICT (zone_id, property_type_id, transaction_type_id, stat_month) DO UPDATE SET
         {", ".join(f"{c} = EXCLUDED.{c}" for c in STAT_COLUMNS[4:])}, computed_at = NOW()
 """
+# Only rows built from sources this run read may be deleted. It reads PropPlus
+# listings alone, so rows holding BotManager posts stay (PRO-722 widens this).
+_STATS_DELETE_STALE = """
+    DELETE FROM public.micro_zone_stats AS s
+     WHERE s.stat_month = %(stat_month)s AND s.botmgr_sample_size = 0
+       AND NOT EXISTS (
+           SELECT 1
+             FROM unnest(%(zone_id)s::text[], %(property_type_id)s::smallint[],
+                         %(transaction_type_id)s::smallint[])
+                  AS k(zone_id, property_type_id, transaction_type_id)
+            WHERE k.zone_id = s.zone_id AND k.property_type_id = s.property_type_id
+              AND k.transaction_type_id = s.transaction_type_id)
+"""
+
+
+def write_stats(conn: Any, rows: list[dict[str, Any]]) -> None:
+    """Make `rows` the month's stats, inside the caller's transaction."""
+    if not rows:
+        # Far more likely a broken or partial read than a market with nothing in it.
+        log.warning("no stat rows computed: this month's stats are left as they are")
+        return
+    keys = {column: [row[column] for row in rows] for column in STAT_COLUMNS[:3]}
+    with conn.cursor() as cur:
+        cur.executemany(_STATS_UPSERT, rows)
+        cur.execute(_STATS_DELETE_STALE, {"stat_month": rows[0]["stat_month"], **keys})
+        log.info("%d stale stat rows deleted", cur.rowcount)
 
 
 def run_batch(
@@ -474,9 +511,7 @@ def run_batch(
     listings = load_listings(conn, as_of, window_months)
     zones, rows = compute(listings, as_of, window_months=window_months, shrinkage_k=shrinkage_k)
     write_zones(conn, zones)
-    if rows:
-        with conn.cursor() as cur:
-            cur.executemany(_STATS_UPSERT, rows)
+    write_stats(conn, rows)
     conn.commit()
     log.info("%d listings -> %d zones, %d stat rows", len(listings), len(zones), len(rows))
 
