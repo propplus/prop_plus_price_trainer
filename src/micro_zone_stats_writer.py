@@ -1,0 +1,89 @@
+"""Write a month's `micro_zone_stats` rows and delete the ones no source has any more."""
+
+from __future__ import annotations
+
+import logging
+from collections import Counter
+from datetime import date
+from typing import Any
+
+log = logging.getLogger("micro_zone_batch")
+
+STAT_COLUMNS = (
+    "zone_id property_type_id transaction_type_id stat_month "
+    "raw_median_ppsm shrunk_median_ppsm mad_ppsm p10_ppsm p25_ppsm p75_ppsm p90_ppsm "
+    "sample_size propplus_sample_size botmgr_sample_size effective_sample_size "
+    "shrinkage_weight shrinkage_k list_to_close_ratio ratio_source calibrated_ppsm "
+    "dom_median_days price_cut_rate absorption_rate quality_grade momentum_status "
+    "last_sample_at"
+).split()
+
+_STATS_UPSERT = f"""
+    INSERT INTO public.micro_zone_stats ({", ".join(STAT_COLUMNS)})
+    VALUES ({", ".join(f"%({c})s" for c in STAT_COLUMNS)})
+    ON CONFLICT (zone_id, property_type_id, transaction_type_id, stat_month) DO UPDATE SET
+        {", ".join(f"{c} = EXCLUDED.{c}" for c in STAT_COLUMNS[4:])}, computed_at = NOW()
+"""
+# A run that did not read posts leaves a row that holds them exactly as it is.
+_KEEP_POST_ROWS = " WHERE micro_zone_stats.botmgr_sample_size = 0"
+_STORED_COUNTS = """
+    SELECT property_type_id, transaction_type_id, count(*) FROM public.micro_zone_stats
+     WHERE stat_month = %(stat_month)s GROUP BY 1, 2
+"""
+_STATS_DELETE_STALE = """
+    DELETE FROM public.micro_zone_stats AS s
+     WHERE s.stat_month = %(stat_month)s
+       AND s.property_type_id = %(pair_property_type_id)s
+       AND s.transaction_type_id = %(pair_transaction_type_id)s
+       AND (%(read_posts)s::boolean OR s.botmgr_sample_size = 0)
+       AND NOT EXISTS (
+           SELECT 1
+             FROM unnest(%(zone_id)s::text[], %(property_type_id)s::smallint[],
+                         %(transaction_type_id)s::smallint[])
+                  AS k(zone_id, property_type_id, transaction_type_id)
+            WHERE k.zone_id = s.zone_id AND k.property_type_id = s.property_type_id
+              AND k.transaction_type_id = s.transaction_type_id)
+"""
+
+
+def write_stats(
+    conn: Any,
+    rows: list[dict[str, Any]],
+    stat_month: date,
+    *,
+    read_posts: bool,
+    force_delete: bool = False,
+) -> None:
+    """Make `rows` the month's stats, inside the caller's transaction.
+
+    A (property type, transaction type) pair with fewer than half as many new
+    rows as stored ones keeps all of them unless `force_delete`: that is far
+    more likely a broken or partial read than a change in the market.
+    """
+    new = Counter((r["property_type_id"], r["transaction_type_id"]) for r in rows)
+    keys = {column: [row[column] for row in rows] for column in STAT_COLUMNS[:3]}
+    deleted = 0
+    with conn.cursor() as cur:
+        # Counted before the upsert, or this run's own rows would pad the stored ones.
+        cur.execute(_STORED_COUNTS, {"stat_month": stat_month})
+        stored = cur.fetchall()
+        cur.executemany(_STATS_UPSERT if read_posts else _STATS_UPSERT + _KEEP_POST_ROWS, rows)
+        if not read_posts and rows and cur.rowcount < len(rows):
+            log.info("%d rows that hold posts left unchanged: posts were not read",
+                     len(rows) - cur.rowcount)
+        for property_type_id, transaction_type_id, old in sorted(stored):
+            count = new[property_type_id, transaction_type_id]
+            if count * 2 < old and not force_delete:
+                log.warning(
+                    "property_type_id=%d transaction_type_id=%d: %d new rows against %d stored, "
+                    "under 50%%, so none of this pair's rows are deleted (--force-delete overrides)",
+                    property_type_id, transaction_type_id, count, old,
+                )
+                continue
+            cur.execute(_STATS_DELETE_STALE, {
+                "stat_month": stat_month, "read_posts": read_posts,
+                "pair_property_type_id": property_type_id,
+                "pair_transaction_type_id": transaction_type_id, **keys,
+            })
+            deleted += cur.rowcount
+    log.info("%d stale stat rows deleted", deleted)

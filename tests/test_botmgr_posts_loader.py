@@ -1,0 +1,835 @@
+"""The batch with BotManager posts, run through `main()` against two fake databases.
+
+Both fakes run the statements that matter on SQLite, so the quality gate, the
+upsert and the deletes under test are the real SQL. No test can reach a real
+database: `os.environ` is cleared and `psycopg.connect` is replaced.
+"""
+
+import os
+import re
+import sqlite3
+import unittest
+from datetime import datetime, time, timedelta
+from decimal import ROUND_HALF_UP, Decimal
+from types import SimpleNamespace
+from unittest import mock
+
+import test_micro_zone_batch as base
+from src import botmgr_posts_loader as loader
+from src import micro_zone_batch as mz
+
+PROP_URL = "postgresql://batch:prop-secret@prop.test:5432/db"
+BOT_URL = "postgresql://reader:bot-secret@bot.test:5432/db"
+TABLES = ("posts", "post_propplus_matches", "post_price_history")
+READER = "propplus_micro_zone_reader"
+MONTH = "2026-12-01"
+
+POINT_A, POINT_B = base.POINT_A, base.POINT_B
+# Another h3_9 cell inside POINT_A's h3_8 cell.
+NEAR_A = (13.7563, 100.5038)
+ADMIN = {POINT_A: (100101, 1001, 10), NEAR_A: (100101, 1001, 10), POINT_B: (200202, 2002, 10)}
+
+
+class FixedClock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return datetime.combine(base.AS_OF, time(12), tz)
+
+
+def noon(age):
+    return base.noon(age)
+
+
+def listed(ppsm=100_000, *, area=30, tx=1, ptype=1, age=10, point=POINT_A, price=None,
+           status="active", closed_at=None, price_cut=False):
+    """One row of the PropPlus listings query."""
+    price = ppsm * area if price is None else price
+    sub, district, province = ADMIN[point]
+    return (ptype, tx, Decimal(str(price)), Decimal(str(area)), status, noon(age), closed_at,
+            price_cut, None, point[0], point[1], sub, district, province)
+
+
+def post(ppsm=100_000, *, area=30, price=None, kind="condo", category="selling", age=10,
+         point=POINT_A, match=None, status="active", extraction="completed", rai=None,
+         posted_at=None):
+    """One BotManager post and its match result."""
+    if price is None:
+        price = ppsm * area
+    return {
+        "property_type": kind, "post_category": category, "post_status": status,
+        "extraction_status": extraction, "extracted_price": price, "area_sqm": area,
+        "land_size_rai": rai, "latitude": point and point[0], "longitude": point and point[1],
+        "posted_at": posted_at or noon(age), "match": match,
+    }
+
+
+def sqlite_params(value):
+    return value.isoformat() if hasattr(value, "isoformat") else value
+
+
+def to_sqlite(sql):
+    return re.sub(r"%\((\w+)\)s", r":\1", re.sub(r"::\w+(\[\])?", "", sql))
+
+
+class LockServer:
+    """PostgreSQL's one session advisory lock."""
+
+    holder = None
+
+
+class PropDb(base.StatsDbConn):
+    """PropPlus: the listings, the admin lookup and a real `micro_zone_stats`."""
+
+    def __init__(self, events, lock=None, stats_db=None):
+        super().__init__()
+        if stats_db is not None:
+            self.db = stats_db
+        self.events = events
+        self.lock = lock or LockServer()
+        self.backfill_rows = []
+        self.lock_lost = False
+        self.broken = False
+        self.on_listings_read = None
+        self.respond = self.answer
+
+    def answer(self, sql, params):
+        self.events.append(("prop", " ".join(sql.split())))
+        if "pg_try_advisory_lock" in sql:
+            if self.lock.holder not in (None, self):
+                return [(False,)]
+            self.lock.holder = self
+            return [(True,)]
+        if "pg_advisory_unlock" in sql:
+            held = self.lock.holder is self
+            if held:
+                self.lock.holder = None
+            return [(held,)]
+        if "pg_locks" in sql:
+            return [(self.lock.holder is self and not self.lock_lost,)]
+        if "th_subdistricts" in sql and "public.listings" not in sql:
+            points = zip(params["lat"], params["lng"])
+            return [(n, *ADMIN.get(point, (None, None, None)))
+                    for n, point in enumerate(points, 1)]
+        if "h3_res9 IS NULL" in sql:
+            return [r for r in self.backfill_rows if r[0] > params[0]]
+        if "FROM public.listings" in sql:
+            found = list(self.listing_rows)
+            if self.on_listings_read:
+                self.on_listings_read()
+            return found
+        return []
+
+    def cursor(self):
+        return PropCursor(self)
+
+    def __enter__(self):
+        return self
+
+    def rollback(self):
+        if self.broken:
+            raise mz.psycopg.OperationalError("connection lost")
+        super().rollback()
+
+    def __exit__(self, kind, *exc):
+        if kind and not self.broken:
+            self.rollback()
+        # Closing a session releases its locks.
+        if self.lock.holder is self:
+            self.lock.holder = None
+        return False
+
+    def statements(self):
+        return [" ".join(sql.split()) for _, sql, _ in self.log if sql]
+
+    def writes(self):
+        return [s for s in self.statements()
+                if s.startswith(("INSERT", "UPDATE", "DELETE"))]
+
+    def rows(self):
+        cur = self.db.execute("SELECT * FROM public.micro_zone_stats")
+        names = [c[0] for c in cur.description]
+        return {tuple(r[:4]): dict(zip(names, r)) for r in cur.fetchall()}
+
+
+class PropCursor(base.StatsCursor):
+    def execute(self, sql, params=None):
+        if "advisory" in sql or "pg_locks" in sql:
+            self.conn.log.append(("execute", sql, params))
+            self.result = self.conn.answer(sql, params)
+        else:
+            super().execute(sql, params)
+
+
+class BotDb:
+    """BotManager: three tables on SQLite plus what the permission check reads."""
+
+    info = SimpleNamespace(port=5432)
+
+    def __init__(self, events):
+        self.events = events
+        self.read_only = None
+        self.closed = False
+        self.log = []
+        self.respond = self.answer
+        self.statements = []
+        self.privileges = set(TABLES)
+        self.policies = [(t, "micro_zone_reader_select", [READER], "SELECT") for t in TABLES]
+        self.db = sqlite3.connect(":memory:")
+        self.db.execute("ATTACH ':memory:' AS public")
+        self.columns = [k for k in post() if k != "match"]
+        self.db.execute(f"CREATE TABLE public.posts (id INTEGER, {', '.join(self.columns)})")
+        self.db.execute("CREATE TABLE public.post_propplus_matches (post_id, match_status)")
+        self.count = 0
+
+    def add(self, *posts):
+        for row in posts:
+            self.count += 1
+            self.db.execute(
+                f"INSERT INTO public.posts VALUES ({', '.join('?' * (len(self.columns) + 1))})",
+                [self.count] + [sqlite_params(row[c]) for c in self.columns])
+            if row["match"]:
+                self.db.execute("INSERT INTO public.post_propplus_matches VALUES (?, ?)",
+                                (self.count, row["match"]))
+
+    def answer(self, sql, params):
+        flat = " ".join(sql.split())
+        self.statements.append(flat)
+        self.events.append(("bot", flat))
+        if "has_table_privilege" in sql:
+            return [(params[0].removeprefix("public.") in self.privileges,)]
+        if "pg_policies" in sql:
+            return self.policies
+        if flat.startswith("SET "):
+            return []
+        cur = self.db.execute(to_sqlite(sql),
+                              {k: sqlite_params(v) for k, v in (params or {}).items()})
+        names = [c[0] for c in cur.description]
+        return [tuple(datetime.fromisoformat(v) if name == "posted_at" else v
+                      for name, v in zip(names, row)) for row in cur.fetchall()]
+
+    def cursor(self):
+        return base.FakeCursor(self)
+
+    def commit(self):
+        pass
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+
+class BatchCase(unittest.TestCase):
+    def setUp(self):
+        self.fresh()
+
+    def fresh(self):
+        self.events = []
+        self.prop = PropDb(self.events)
+        self.bot = BotDb(self.events)
+        self.connected = []
+
+    def connect(self, url, **kwargs):
+        self.connected.append(url)
+        self.events.append(("connect", url))
+        return {PROP_URL: self.prop, BOT_URL: self.bot}[url]
+
+    def run_batch(self, *argv, bot=True):
+        env = {"SUPABASE_DB_URL_SERVICE": PROP_URL}
+        if bot:
+            env["BOT_MGR_DB_URL_READONLY"] = BOT_URL
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch("psycopg.connect", self.connect), \
+                mock.patch.object(mz, "datetime", FixedClock):
+            mz.main(list(argv))
+        return self.prop.rows()
+
+    def province(self, rows, ptype=1, tx=1):
+        return rows.get(("province:10", ptype, tx, MONTH))
+
+    def post_count(self, rows):
+        return sum(r["botmgr_sample_size"] for k, r in rows.items() if k[0] == "province:10")
+
+
+class QualityGateTests(BatchCase):
+    def read(self, row):
+        """How many posts the BotManager query hands over when the table holds `row`."""
+        self.fresh()
+        self.bot.add(row)
+        with mock.patch("psycopg.connect", self.connect), self.assertLogs(level="WARNING"):
+            return len(loader.read_posts(BOT_URL, *mz.sample_window(base.AS_OF, 6)))
+
+    def test_the_query_itself_holds_every_gate(self):
+        since, until = mz.sample_window(base.AS_OF, 6)
+        self.assertEqual(self.read(post()), 1)
+        self.assertEqual(self.read(post(posted_at=since)), 1)
+        rejected = {
+            "not active": post(status="duplicate"),
+            "not extracted": post(extraction="failed"),
+            "another category": post(category="buying"),
+            "no price": post(price=0),
+            "negative price": post(price=-1),
+            "no size": post(area=None, price=1_000_000),
+            "no latitude": dict(post(), latitude=None),
+            "no longitude": dict(post(), longitude=None),
+            "older than 6 months": post(posted_at=since - timedelta(seconds=1)),
+            "after the run date": post(posted_at=until),
+            "no date": dict(post(), posted_at=None),
+        }
+        for case, row in rejected.items():
+            with self.subTest(case=case):
+                self.assertEqual(self.read(row), 0)
+
+    def test_only_posts_that_pass_every_gate_are_used(self):
+        self.bot.add(*[post(match="no_match") for _ in range(5)])
+        self.bot.add(
+            post(status="duplicate"), post(extraction="pending"), post(category="wanted"),
+            post(price=0), post(area=None, price=3_000_000), post(area=0, rai=0, price=3_000_000),
+            post(point=None), post(age=200), post(kind="other"), post(kind=None),
+        )
+        row = self.province(self.run_batch())
+        self.assertEqual((row["botmgr_sample_size"], row["sample_size"]), (5, 5))
+
+    def test_one_missing_coordinate_is_enough_to_drop_a_post(self):
+        self.bot.add(*[post() for _ in range(5)])
+        for column in ("latitude", "longitude"):
+            self.bot.add(dict(post(), **{column: None}))
+        self.assertEqual(self.province(self.run_batch())["botmgr_sample_size"], 5)
+
+    def test_land_size_in_rai_becomes_square_metres(self):
+        self.bot.add(*[post(kind="land", area=None, rai=2, price=3_200_000) for _ in range(5)])
+        self.assertEqual(self.province(self.run_batch(), ptype=3)["raw_median_ppsm"], 1_000)
+
+    def test_area_sqm_wins_over_rai_and_zero_falls_back_to_rai(self):
+        self.bot.add(*[post(kind="land", area=400, rai=2, price=400_000) for _ in range(5)])
+        self.assertEqual(self.province(self.run_batch(), ptype=3)["raw_median_ppsm"], 1_000)
+        self.fresh()
+        self.bot.add(*[post(kind="land", area=0, rai=2, price=3_200_000) for _ in range(5)])
+        self.assertEqual(self.province(self.run_batch(), ptype=3)["raw_median_ppsm"], 1_000)
+
+    def test_townhouse_is_a_house_and_categories_map_to_transaction_types(self):
+        self.bot.add(*[post(kind="townhouse", area=100) for _ in range(5)])
+        self.bot.add(*[post(category="renting", price=15_000) for _ in range(5)])
+        rows = self.run_batch()
+        self.assertEqual(self.province(rows, ptype=2, tx=1)["botmgr_sample_size"], 5)
+        self.assertEqual(self.province(rows, ptype=1, tx=2)["botmgr_sample_size"], 5)
+        self.assertEqual({k[1:3] for k in rows}, {(2, 1), (1, 2)})
+
+    def test_sanity_bounds_apply_to_posts(self):
+        self.bot.add(*[post() for _ in range(5)])
+        self.bot.add(post(ppsm=2_000_000))
+        self.assertEqual(self.province(self.run_batch())["botmgr_sample_size"], 5)
+
+
+class DedupeTests(BatchCase):
+    # Land, so that one price and area is in bounds for both sale and rent.
+    LISTING = dict(ptype=3, area=200, price=200_000, age=40)
+    POST = dict(kind="land", area=200, price=200_000, age=40)
+
+    def kept(self, listing_change=None, post_change=None, copies=5):
+        self.fresh()
+        listing = dict(self.LISTING, **(listing_change or {}))
+        self.prop.listing_rows = [listed(**listing) for _ in range(3)]
+        self.bot.add(*[post(**dict(self.POST, **(post_change or {}))) for _ in range(copies)])
+        rows = self.run_batch()
+        row = self.province(rows, ptype=3, tx=listing.get("tx", 1))
+        self.assertEqual(row["propplus_sample_size"], 3, "a listing is always kept")
+        return self.post_count(rows)
+
+    def test_a_likely_duplicate_is_cut_whatever_it_looks_like(self):
+        self.assertEqual(self.kept(post_change=dict(match="likely_duplicate", price=400_000,
+                                                    point=POINT_B)), 0)
+
+    def test_an_unmatched_copy_of_a_listing_is_cut_up_to_each_limit(self):
+        for change in ({}, {"price": 210_000}, {"price": 190_000}, {"area": 210},
+                       {"area": 190}, {"age": 10}, {"age": 70}):
+            with self.subTest(change=change):
+                self.assertEqual(self.kept(post_change=change), 0)
+
+    def test_past_any_one_limit_the_post_is_kept(self):
+        for change in ({"price": 210_001}, {"price": 189_999}, {"area": 210.01},
+                       {"area": 189.99}, {"age": 9}, {"age": 71}, {"point": NEAR_A},
+                       {"category": "renting"}):
+            with self.subTest(change=change):
+                self.assertEqual(self.kept(post_change=change), 5)
+
+    def test_the_property_type_has_to_match(self):
+        rent = dict(tx=2, price=20_000, ptype=3)
+        unmatched = dict(category="renting", price=20_000)
+        self.assertEqual(self.kept(rent, unmatched), 0)
+        self.assertEqual(self.kept(rent, dict(unmatched, kind="house")), 5)
+
+    def test_a_post_with_another_match_result_is_not_judged_by_the_fallback_rule(self):
+        for match in ("no_match", "possible_match"):
+            with self.subTest(match=match):
+                self.assertEqual(self.kept(post_change={"match": match}), 5)
+
+    def test_the_30_days_are_bangkok_dates(self):
+        # 30 days and 13 hours after the listing as instants, but 31 dates after it.
+        late = noon(9).replace(hour=1)
+        self.assertEqual(self.kept(post_change={"posted_at": late}), 5)
+
+
+class WeightTests(BatchCase):
+    def posts(self, n, **kwargs):
+        self.bot.add(*[post(match="no_match", **kwargs) for _ in range(n)])
+
+    def test_four_posts_are_below_the_threshold(self):
+        self.posts(4)
+        self.assertEqual(self.run_batch(), {})
+
+    def test_two_listings_and_two_posts_pass(self):
+        self.prop.listing_rows = [listed(), listed()]
+        self.posts(2, ppsm=120_000)
+        row = self.province(self.run_batch())
+        self.assertEqual(
+            (row["sample_size"], row["propplus_sample_size"], row["botmgr_sample_size"]),
+            (4, 2, 2))
+        self.assertEqual(row["effective_sample_size"], 3.4)
+        self.assertEqual(row["shrinkage_weight"], round(3.4 / 18.4, 4))
+
+    def test_post_weight_moves_the_median_and_the_effective_size(self):
+        self.prop.listing_rows = [listed() for _ in range(3)]
+        self.posts(4, ppsm=200_000)
+        row = self.province(self.run_batch())
+        self.assertEqual((row["raw_median_ppsm"], row["effective_sample_size"]), (100_000, 5.8))
+        self.assertEqual(row["mad_ppsm"], 0)
+        row = self.province(self.run_batch("--post-weight", "1.0"))
+        self.assertEqual((row["raw_median_ppsm"], row["effective_sample_size"]), (200_000, 7))
+        row = self.province(self.run_batch("--post-weight", "2"))
+        self.assertEqual((row["raw_median_ppsm"], row["effective_sample_size"]), (200_000, 11))
+
+    def test_exactly_3_effective_samples_is_enough(self):
+        for weight, n in (("0.75", 4), ("0.6", 5)):
+            with self.subTest(weight=weight):
+                self.fresh()
+                self.posts(n)
+                row = self.province(self.run_batch("--post-weight", weight))
+                self.assertEqual(row["effective_sample_size"], 3)
+
+    def test_grade_counts_the_effective_size_not_the_rows(self):
+        self.posts(40)  # 28 effective: short of the 30 that grade A needs
+        self.assertEqual(self.province(self.run_batch())["quality_grade"], "B")
+        self.posts(3)  # 30.1
+        self.assertEqual(self.province(self.run_batch())["quality_grade"], "A")
+
+    def test_momentum_uses_the_weighted_median_and_size(self):
+        self.prop.listing_rows = ([listed() for _ in range(3)]
+                                  + [listed(age=120) for _ in range(3)])
+        self.posts(4, ppsm=200_000)  # recent: 2.8 effective against the listings' 3
+        self.assertEqual(self.province(self.run_batch())["momentum_status"], "stable")
+        self.fresh()
+        self.posts(4, ppsm=200_000)
+        self.posts(4, age=120)  # 2.8 effective in each period
+        self.assertEqual(self.province(self.run_batch())["momentum_status"], "insufficient")
+
+    def test_post_weight_must_be_a_positive_number(self):
+        for bad in ("0", "-1", "nan", "inf"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit), \
+                    mock.patch("sys.stderr"):
+                self.run_batch("--post-weight", bad)
+        self.assertEqual(self.connected, [])
+
+
+def as_stored(row):
+    """`effective_sample_size` as its NUMERIC(10,2) column keeps it."""
+    return Decimal(str(row["effective_sample_size"])).quantize(Decimal("0.01"), ROUND_HALF_UP)
+
+
+class RangeOrderTests(BatchCase):
+    """The lookup RPC orders overlapping zones of one level by the stored
+    `effective_sample_size`, then `zone_id`, and counts on a row with a price
+    range coming before a row without one."""
+
+    def test_a_row_without_a_range_never_ties_with_one_that_has_it(self):
+        self.prop.listing_rows = [listed(point=POINT_B) for _ in range(3)]  # 3.0: a range
+        self.bot.add(*[post(ppsm=130_000) for _ in range(4)])  # 2.996: none
+        rows = self.run_batch("--post-weight", "0.749")
+        found = [rows[(f"subdistrict:{code}", 1, 1, MONTH)] for code in (100101, 200202)]
+        first, second = sorted(found, key=lambda r: (-as_stored(r), r["zone_id"]))
+        self.assertEqual([first["zone_id"], second["zone_id"]],
+                         ["subdistrict:200202", "subdistrict:100101"])
+        self.assertIsNotNone(first["p10_ppsm"])
+        self.assertIsNone(second["p10_ppsm"])
+
+    def test_a_row_has_a_range_exactly_when_its_stored_size_reaches_3(self):
+        self.prop.listing_rows = [listed() for _ in range(2)]
+        self.bot.add(*[post(ppsm=130_000, point=POINT_B) for _ in range(4)])
+        for weight in ("0.001", "0.7", "0.7499", "0.749999", "0.75", "0.7501", "2"):
+            with self.subTest(weight=weight):
+                for row in self.run_batch("--post-weight", weight).values():
+                    ranged = as_stored(row) >= 3
+                    self.assertEqual(row["p10_ppsm"] is not None, ranged, row)
+                    self.assertEqual(row["p90_ppsm"] is not None, ranged, row)
+                    # The column has nothing left to round.
+                    self.assertEqual(row["effective_sample_size"], float(as_stored(row)))
+
+    def test_float_error_does_not_cut_a_hundredth_off(self):
+        self.prop.listing_rows = [listed() for _ in range(2)]
+        self.bot.add(*[post(ppsm=130_000) for _ in range(3)])  # 2 + 2.1
+        self.assertEqual(self.province(self.run_batch())["effective_sample_size"], 4.1)
+
+
+class PermissionTests(BatchCase):
+    def assert_refused(self, table):
+        self.prop.listing_rows = [listed() for _ in range(3)]
+        self.prop.backfill_rows = [("11111111-1111-1111-1111-111111111111", *POINT_A)]
+        with self.assertRaisesRegex(RuntimeError, rf"public\.{table}\b"):
+            self.run_batch()
+        self.assertEqual(self.prop.writes(), [])
+        self.assertEqual(self.prop.rows(), {})
+        self.assertFalse([s for s in self.bot.statements if "FROM public.posts" in s])
+        self.assertTrue(self.bot.closed)
+        self.assertIsNone(self.prop.lock.holder)
+
+    def test_a_missing_select_privilege_names_the_table(self):
+        for table in TABLES:
+            with self.subTest(table=table):
+                self.fresh()
+                self.bot.privileges.remove(table)
+                self.assert_refused(table)
+
+    def test_a_missing_or_unsuitable_policy_names_the_table(self):
+        unsuitable = {
+            "absent": None,
+            "for another role": ("micro_zone_reader_select", ["authenticated"], "SELECT"),
+            "not for SELECT": ("micro_zone_reader_select", [READER], "ALL"),
+            "another name": ("service_role_read", [READER], "SELECT"),
+        }
+        for table in TABLES:
+            for case, policy in unsuitable.items():
+                with self.subTest(table=table, case=case):
+                    self.fresh()
+                    self.bot.policies = [p for p in self.bot.policies if p[0] != table]
+                    if policy:
+                        self.bot.policies.append((table, *policy))
+                    self.assert_refused(table)
+
+    def test_a_policy_shared_with_other_roles_counts(self):
+        self.bot.policies = [(t, name, ["someone", *roles], cmd)
+                             for t, name, roles, cmd in self.bot.policies]
+        self.bot.add(*[post() for _ in range(5)])
+        self.assertEqual(self.province(self.run_batch())["botmgr_sample_size"], 5)
+
+
+class EmptyInputTests(BatchCase):
+    def test_an_empty_match_table_warns_and_the_fallback_rule_still_cuts(self):
+        self.prop.listing_rows = [listed() for _ in range(3)]
+        self.bot.add(post(), *[post(ppsm=130_000) for _ in range(2)])
+        with self.assertLogs(level="WARNING") as logs:
+            row = self.province(self.run_batch())
+        self.assertIn("post_propplus_matches has 0 rows", "\n".join(logs.output))
+        self.assertEqual(row["botmgr_sample_size"], 2)
+
+    def test_match_rows_without_a_likely_duplicate_do_not_warn(self):
+        self.bot.add(*[post(match="no_match") for _ in range(5)])
+        with self.assertNoLogs(level="WARNING"):
+            rows = self.run_batch()
+        self.assertEqual(self.province(rows)["botmgr_sample_size"], 5)
+
+    def test_no_posts_at_all_finishes_with_the_listings(self):
+        self.prop.listing_rows = [listed() for _ in range(3)]
+        row = self.province(self.run_batch())
+        self.assertEqual((row["propplus_sample_size"], row["botmgr_sample_size"]), (3, 0))
+        self.assertIn(BOT_URL, self.connected)
+
+
+class ConnectionTests(BatchCase):
+    def setUp(self):
+        super().setUp()
+        self.prop.listing_rows = [listed() for _ in range(3)]
+        self.bot.add(*[post() for _ in range(5)])
+
+    def test_without_the_url_or_with_skip_posts_botmanager_is_never_contacted(self):
+        for argv, bot in (((), False), (("--skip-posts",), True)):
+            with self.subTest(argv=argv, bot=bot):
+                self.connected.clear()
+                row = self.province(self.run_batch(*argv, bot=bot))
+                self.assertEqual(self.connected, [PROP_URL])
+                self.assertEqual((row["sample_size"], row["botmgr_sample_size"]), (3, 0))
+
+    def test_an_empty_url_counts_as_unset(self):
+        with mock.patch.dict(os.environ, {"SUPABASE_DB_URL_SERVICE": PROP_URL,
+                                          "BOT_MGR_DB_URL_READONLY": ""}, clear=True), \
+                mock.patch("psycopg.connect", self.connect):
+            mz.main([])
+        self.assertEqual(self.connected, [PROP_URL])
+
+    def test_the_botmanager_session_is_read_only_before_anything_else(self):
+        self.run_batch()
+        self.assertEqual(self.connected, [PROP_URL, BOT_URL])
+        self.assertEqual(self.bot.statements[0],
+                         "SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+        self.assertIs(self.bot.read_only, True)
+        self.assertTrue(self.bot.closed)
+
+
+class LifecycleUnchangedTests(BatchCase):
+    COLUMNS = ("dom_median_days", "absorption_rate", "price_cut_rate")
+
+    def test_posts_change_no_lifecycle_value(self):
+        self.prop.listing_rows = [
+            listed(age=100, status="closed", closed_at=noon(5)),
+            listed(age=50, price_cut=True),
+            listed(age=40),
+            listed(age=20),
+        ]
+        before = self.run_batch(bot=False)
+        self.bot.add(*[post(ppsm=130_000, age=age) for age in (1, 2, 3, 150, 160)])
+        after = self.run_batch()
+        self.assertEqual(self.province(after)["botmgr_sample_size"], 5)
+        for key, row in before.items():
+            self.assertEqual([after[key][c] for c in self.COLUMNS],
+                             [row[c] for c in self.COLUMNS])
+
+    def test_a_row_built_from_posts_alone_has_none(self):
+        self.bot.add(*[post() for _ in range(5)])
+        row = self.province(self.run_batch())
+        self.assertEqual([row[c] for c in self.COLUMNS], [None, None, None])
+
+
+class LastSampleTests(BatchCase):
+    def newest(self):
+        return datetime.fromisoformat(self.province(self.run_batch())["last_sample_at"])
+
+    def test_the_newest_of_listings_and_posts(self):
+        self.prop.listing_rows = [listed(age=60) for _ in range(3)]
+        self.bot.add(*[post(ppsm=130_000, age=5) for _ in range(2)])
+        self.assertEqual(self.newest(), noon(5))
+        self.prop.listing_rows.append(listed(age=2))
+        self.assertEqual(self.newest(), noon(2))
+
+    def test_a_post_that_was_filtered_out_does_not_date_the_row(self):
+        self.prop.listing_rows = [listed(age=20) for _ in range(3)]
+        self.bot.add(post(age=1),  # a copy of a listing
+                     post(ppsm=2_000_000, age=1),  # out of bounds
+                     post(ppsm=130_000, age=1, match="likely_duplicate"))
+        self.assertEqual(self.newest(), noon(20))
+
+    def test_every_row_is_dated_and_an_old_one_is_downgraded(self):
+        self.bot.add(*[post(age=100) for _ in range(50)])
+        rows = self.run_batch()
+        self.assertEqual({r["quality_grade"] for r in rows.values()}, {"C"})
+        self.assertEqual({r["last_sample_at"] for r in rows.values()}, {noon(100).isoformat()})
+        self.bot.add(post(age=90))
+        self.assertEqual({r["quality_grade"] for r in self.run_batch().values()}, {"A"})
+
+
+class LockTests(BatchCase):
+    def setUp(self):
+        super().setUp()
+        self.prop.listing_rows = [listed() for _ in range(3)]
+        self.bot.add(*[post(ppsm=130_000) for _ in range(5)])
+
+    def test_the_lock_comes_before_the_first_read_in_every_mode(self):
+        for argv, bot in (((), True), (("--skip-posts",), True), ((), False)):
+            with self.subTest(argv=argv, bot=bot):
+                self.events.clear()
+                self.run_batch(*argv, bot=bot)
+                statements = [e for e in self.events if e[0] != "connect"]
+                self.assertEqual(statements[0][0], "prop")
+                self.assertIn("pg_try_advisory_lock", statements[0][1])
+
+    def test_it_is_held_past_the_backfill_commits_until_the_stats_are_committed(self):
+        self.prop.backfill_rows = [("11111111-1111-1111-1111-111111111111", *POINT_A)]
+        self.prop.seed("h3_9:gone")  # so that the run has something to delete
+        self.run_batch()
+        trail = [(kind, " ".join((sql or "").split())) for kind, sql, _ in self.prop.log]
+        def at(text):
+            return next(i for i, (_, sql) in enumerate(trail) if text in sql)
+        unlock = at("pg_advisory_unlock")
+        self.assertGreater(unlock, at("DELETE FROM public.micro_zone_stats"))
+        self.assertIn(("commit", ""), trail[at("DELETE FROM public.micro_zone_stats"):unlock])
+        self.assertIsNone(self.prop.lock.holder)
+
+    def test_an_overlapping_run_reads_and_writes_nothing_and_revives_no_row(self):
+        gone = [listed(point=POINT_B) for _ in range(3)]
+        self.prop.listing_rows += gone
+        self.run_batch("--skip-posts")
+        refused = []
+
+        def second_run():
+            # The listings behind POINT_B vanish while the first run is under way.
+            other = PropDb([], lock=self.prop.lock, stats_db=self.prop.db)
+            other.listing_rows = [listed() for _ in range(3)]
+            first, self.prop = self.prop, other
+            try:
+                self.run_batch("--skip-posts", "--force-delete")
+            except RuntimeError as error:
+                refused.append((error, other))
+            finally:
+                self.prop = first
+
+        self.prop.on_listings_read = second_run
+        self.run_batch("--skip-posts")
+        self.prop.on_listings_read = None
+
+        self.assertEqual(len(refused), 1)
+        error, other = refused[0]
+        self.assertIn("lock", str(error))
+        self.assertEqual(len(other.statements()), 1, other.statements())
+        # The next run, with the lock free, drops POINT_B and it stays dropped.
+        self.prop.listing_rows = [listed() for _ in range(3)]
+        rows = self.run_batch("--skip-posts", "--force-delete")
+        self.assertNotIn("district:2002", {k[0] for k in rows})
+
+    def test_an_error_releases_the_lock_after_rolling_back(self):
+        for bot in (True, False):
+            with self.subTest(bot=bot):
+                self.fresh()
+
+                def fail():
+                    raise ValueError("read failed")
+
+                self.prop.on_listings_read = fail
+                with self.assertRaisesRegex(ValueError, "read failed"):
+                    self.run_batch(bot=bot)
+                kinds = [kind if not sql else sql for kind, sql, _ in self.prop.log]
+                unlock = next(i for i, s in enumerate(kinds) if "pg_advisory_unlock" in s)
+                self.assertIn("rollback", kinds[:unlock])
+                self.assertIsNone(self.prop.lock.holder)
+
+    def test_a_failed_release_does_not_hide_the_first_error(self):
+        def fail():
+            self.prop.broken = True
+            raise ValueError("read failed")
+
+        self.prop.on_listings_read = fail
+        with self.assertRaisesRegex(ValueError, "read failed"), self.assertLogs(level="WARNING"):
+            self.run_batch()
+
+    def test_a_transaction_pooler_connection_is_refused(self):
+        self.prop.info = SimpleNamespace(port=6543)
+        with self.assertRaisesRegex(RuntimeError, "6543"):
+            self.run_batch()
+        self.assertEqual(self.prop.statements(), [])
+        self.assertEqual(self.bot.statements, [])
+
+    def test_nothing_is_written_if_the_session_lost_the_lock(self):
+        self.prop.lock_lost = True
+        with self.assertRaisesRegex(RuntimeError, "lock"):
+            self.run_batch()
+        self.assertEqual([s for s in self.prop.writes() if "micro_zone" in s], [])
+
+
+class StaleRowTests(BatchCase):
+    def setUp(self):
+        super().setUp()
+        self.prop.listing_rows = [listed() for _ in range(3)]
+        self.bot.add(*[post(ppsm=130_000, point=POINT_B) for _ in range(5)])
+
+    def keys(self):
+        return set(self.prop.rows())
+
+    def test_a_zone_left_with_posts_only_is_recomputed_from_posts(self):
+        self.prop.listing_rows += [listed(point=POINT_B) for _ in range(3)]
+        before = self.run_batch()
+        key = ("district:2002", 1, 1, MONTH)
+        self.assertEqual(before[key]["propplus_sample_size"], 3)
+        self.prop.listing_rows = [listed() for _ in range(3)]
+        row = self.run_batch()[key]
+        self.assertEqual((row["propplus_sample_size"], row["botmgr_sample_size"]), (0, 5))
+        self.assertEqual(row["raw_median_ppsm"], 130_000)
+
+    def test_rows_with_no_result_from_either_source_are_deleted_even_with_posts(self):
+        self.prop.seed("h3_9:gone", botmgr=4)
+        self.prop.seed("h3_9:older", month="2026-11-01", botmgr=4)
+        self.run_batch()
+        self.assertNotIn(("h3_9:gone", 1, 1, MONTH), self.keys())
+        self.assertIn(("h3_9:older", 1, 1, "2026-11-01"), self.keys())
+
+    def test_a_run_without_posts_neither_deletes_nor_overwrites_rows_that_hold_them(self):
+        self.prop.listing_rows += [listed(point=POINT_B) for _ in range(3)]
+        full = self.run_batch()
+        self.prop.seed("h3_9:gone", botmgr=4)
+        self.prop.listing_rows = [listed(ppsm=90_000) for _ in range(3)]
+        for argv, bot in ((("--skip-posts",), True), ((), False)):
+            with self.subTest(argv=argv, bot=bot):
+                rows = self.run_batch(*argv, "--force-delete", bot=bot)
+                self.assertIn(("h3_9:gone", 1, 1, MONTH), rows)
+                holding_posts = {k: r for k, r in full.items() if r["botmgr_sample_size"]}
+                self.assertTrue(holding_posts)
+                for key, row in holding_posts.items():
+                    self.assertEqual(rows[key], row)
+                # A row built from listings alone is still recomputed.
+                key = (base.cell(POINT_A, 9), 1, 1, MONTH)
+                self.assertEqual(rows[key]["raw_median_ppsm"], 90_000)
+
+
+class ProtectionTests(BatchCase):
+    """A run of 3 condo listings at one point writes 5 rows for the pair (1, 1)."""
+
+    def setUp(self):
+        super().setUp()
+        self.prop.listing_rows = [listed() for _ in range(3)]
+
+    def seed(self, n, ptype=1, tx=1, **kwargs):
+        for i in range(n):
+            self.prop.seed(f"h3_9:old{ptype}{tx}-{i}", ptype=ptype, tx=tx, **kwargs)
+
+    def old(self, rows, ptype=1, tx=1):
+        return sum(k[0].startswith("h3_9:old") and k[1:3] == (ptype, tx) and k[3] == MONTH
+                   for k in rows)
+
+    def test_below_half_keeps_the_pairs_rows_and_warns_without_secrets(self):
+        for argv, bot in (((), True), (("--skip-posts",), True), ((), False)):
+            with self.subTest(argv=argv, bot=bot):
+                self.fresh()
+                self.prop.listing_rows = [listed() for _ in range(3)]
+                self.seed(11)
+                with self.assertLogs(level="WARNING") as logs:
+                    rows = self.run_batch(*argv, bot=bot)
+                self.assertEqual(self.old(rows), 11)
+                self.assertEqual(len(rows), 16)  # the 5 new rows are still written
+                text = "\n".join(logs.output)
+                self.assertRegex(text, r"property_type_id=1 transaction_type_id=1.*\b5\b.*\b11\b")
+                self.assertNotIn("secret", text)
+
+    def test_exactly_half_deletes(self):
+        self.seed(10)
+        self.assertEqual(self.old(self.run_batch()), 0)
+
+    def test_the_count_is_taken_before_this_runs_rows_are_added(self):
+        self.seed(9)
+        self.assertEqual(self.old(self.run_batch()), 0)
+        self.seed(6)  # 11 rows now stored against 5 new
+        self.assertEqual(self.old(self.run_batch()), 6)
+
+    def test_a_pair_that_vanished_is_kept_while_the_others_are_cleaned(self):
+        self.seed(1)
+        self.seed(4, tx=2)
+        self.seed(3, ptype=2)
+        self.seed(2, tx=2, month="2026-11-01")
+        with self.assertLogs(level="WARNING") as logs:
+            rows = self.run_batch()
+        self.assertEqual((self.old(rows), self.old(rows, tx=2), self.old(rows, ptype=2)),
+                         (0, 4, 3))
+        text = "\n".join(logs.output)
+        self.assertRegex(text, r"property_type_id=1 transaction_type_id=2.*\b0\b.*\b4\b")
+        self.assertRegex(text, r"property_type_id=2 transaction_type_id=1.*\b0\b.*\b3\b")
+        self.assertNotIn("property_type_id=1 transaction_type_id=1", text)
+
+    def test_force_delete_overrides_the_protection(self):
+        self.seed(11)
+        self.seed(4, tx=2)
+        rows = self.run_batch("--force-delete")
+        self.assertEqual((self.old(rows), self.old(rows, tx=2), len(rows)), (0, 0, 5))
+
+    def test_an_empty_result_keeps_the_month_unless_forced(self):
+        self.prop.listing_rows = []
+        self.seed(2)
+        with self.assertLogs(level="WARNING"):
+            self.assertEqual(self.old(self.run_batch()), 2)
+        self.assertEqual(self.run_batch("--force-delete"), {})
+
+
+if __name__ == "__main__":
+    unittest.main()
