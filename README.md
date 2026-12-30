@@ -34,28 +34,34 @@ python -m src.train --lookback-days 180
 ## Micro-Zone batch
 
 ```bash
-python -m src.micro_zone_batch
+uv run --env-file .env python -m src.micro_zone_batch
 ```
+
+The batch reads its environment only; it does not open `.env` by itself.
 
 Posts are read only when `BOT_MGR_DB_URL_READONLY` is set, and only as
 `propplus_micro_zone_reader` with its `USING (true)` policies.
 
-A run that read posts is compared with the month's stored rows. While the month
-has none, such as the first run after a month turns, it is compared with the
-latest earlier month that has rows. If that month has rows built from posts and
-this run has none, nothing is written. A property and transaction type that
-keeps under half of its post samples is only warned about. A month to compare
-with that has no rows from posts, or an empty table, stops nothing.
-`--force-delete` overrides the refusal and the 50% delete guard.
+A run that read posts is compared with the latest month, up to its own, that has
+rows built from posts (`botmgr_sample_size > 0`). Months and rows without posts
+in between, such as those of a `--skip-posts` run, do not count. If there is
+such a month and this run has no post, nothing is written. A property and
+transaction type that keeps under half of its post samples is only warned about.
+A table with no row built from posts stops nothing. `--force-delete` overrides
+the refusal and the 50% delete guard. It resets nothing: while an older month
+still has rows built from posts and no later one does, the next run without a
+post is refused again.
 
-A run that computes no stat row at all logs a warning. That alone does not
-change the exit status.
+A run that computes 0 stat rows logs a `WARNING`, and that alone does not change
+the exit status: where the month has no stored row and nothing above refuses the
+run, it still ends with 0. An alert that watches the exit status alone misses
+it: it has to read the log too.
 
 | Exit status | Meaning |
 |---|---|
 | 0 | Done: the month's stats are the new ones. A run that did not read posts (`--skip-posts`, or no BotManager URL) leaves rows that hold posts as they were. |
 | 1 | An error or a refusal, named in the log. No stats were committed; `h3_res*` backfill batches that had already committed stay. |
-| 2 | Bad arguments: nothing was connected to. |
+| 2 | Bad arguments, including a flag the scheduled runner refuses: nothing was connected to. |
 | 3 | The new stats are committed, but some property and transaction type had under half as many new rows as stored ones, so none of its old rows were deleted. The month mixes new and old rows: check the log. A run that did not read posts ends this way only if rows without posts were left that it would have deleted. |
 
 ### Scheduled run
@@ -67,6 +73,19 @@ and ends with the batch's exit status. Its last line on stderr says `OK` (0),
 exit 1) or `FAILED` (anything else). Arguments replace the whole default
 command, `uv run python -m src.micro_zone_batch`. This repo installs no
 schedule for it.
+
+It does not start the batch in these cases:
+
+- an argument is `--force-delete` or `--skip-posts`, or an abbreviation of one
+  (exit 2);
+- `BOT_MGR_DB_URL_READONLY` is missing or empty, so the run would use listings
+  only (exit 1);
+- `uv` fails, or cannot read the env file in full (exit 1; `uv`'s message is
+  not shown, because it can quote a line of the file).
+
+It needs `uv`. The env file is `.env` in the repo root, or the one `UV_ENV_FILE`
+names, read by `uv run`: a variable that is already set, even to nothing, wins
+over the file. Single-quote a value that holds `$`, or `uv` expands it.
 
 ## Docker
 

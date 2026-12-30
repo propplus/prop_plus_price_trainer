@@ -1,5 +1,8 @@
 graphify-out/
 
+# Local secrets
+.env
+
 # Python
 __pycache__/
 *.py[cod]
