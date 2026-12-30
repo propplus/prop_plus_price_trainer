@@ -9,7 +9,7 @@ import os
 import re
 import sqlite3
 import unittest
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from types import SimpleNamespace
 from unittest import mock
@@ -692,7 +692,7 @@ class PostLossTests(BatchCase):
 
 
 class NewMonthPostLossTests(BatchCase):
-    """A month without rows yet is compared with the latest earlier month that has rows."""
+    """A run is compared with the latest month, up to its own, that has rows from posts."""
 
     def setUp(self):
         super().setUp()
@@ -730,30 +730,43 @@ class NewMonthPostLossTests(BatchCase):
         self.lose_posts()
         self.assert_stopped()
 
-    def test_the_latest_month_with_rows_counts_however_far_back(self):
+    def test_the_latest_month_with_posts_counts_however_far_back(self):
         self.move("2026-11-01", "2026-09-01")
         self.lose_posts()
         self.assert_stopped()
 
-    def test_only_the_latest_month_with_rows_counts(self):
+    def test_a_later_month_of_listings_alone_does_not_hide_the_posts(self):
         # October holds posts, November holds rows of listings alone.
         self.move("2026-11-01", "2026-10-01")
         self.prop.seed("h3_9:listings-only", month="2026-11-01")
         self.lose_posts()
-        self.run_batch()
+        self.assert_stopped()
+
+    def test_only_the_latest_month_with_posts_counts(self):
+        # An older month with far more posts than November's 50.
+        self.prop.seed("h3_9:older", month="2026-10-01", botmgr=1000)
+        self.prop.seed("h3_9:listings-only", month="2026-11-01")
+        self.lose_posts(keep=10)
+        with self.assertNoLogs(level="WARNING"):
+            self.run_batch()
         self.assertEqual(self.exit_code, 0)
-        self.assertIn(MONTH, self.months())
 
     def test_the_latest_month_holds_posts_and_an_older_one_none(self):
         self.prop.seed("h3_9:listings-only", month="2026-10-01")
         self.lose_posts()
         self.assert_stopped()
 
-    def test_a_month_that_has_rows_is_compared_with_itself(self):
+    def test_a_month_with_rows_from_posts_is_compared_with_itself(self):
+        self.move("2026-11-01", "2026-10-01")
+        self.prop.seed("h3_9:with-posts", botmgr=4)  # December
+        self.lose_posts()
+        with self.assertRaisesRegex(RuntimeError, "2026-12-01 has rows built from posts"):
+            self.run_batch()
+
+    def test_the_months_own_rows_of_listings_alone_do_not_hide_the_posts(self):
         self.prop.seed("h3_9:listings-only")  # December
         self.lose_posts()
-        self.run_batch()
-        self.assertEqual(self.exit_code, 0)
+        self.assert_stopped()
 
     def test_a_later_month_is_not_looked_at(self):
         self.move("2026-11-01", "2027-01-01")
@@ -799,6 +812,55 @@ class NewMonthPostLossTests(BatchCase):
                 self.run_batch(*argv, bot=bot)
                 self.assertEqual(self.exit_code, 0)
                 self.assertIn(MONTH, self.months())
+
+
+class SkippedMonthPostLossTests(BatchCase):
+    """December reads posts, January is run with --skip-posts, February reads none."""
+
+    def setUp(self):
+        super().setUp()
+        self.prop.listing_rows = [listed() for _ in range(3)]
+        self.bot.add(*[post(ppsm=140_000, match="no_match") for _ in range(10)])
+        self.run_batch()
+        self.run_on(date(2027, 1, 25), "--skip-posts")
+        self.bot.db.execute("DELETE FROM public.posts")
+        self.bot.db.execute("DELETE FROM public.post_propplus_matches")
+        self.before = self.prop.rows()
+        self.prop.log.clear()
+        self.prop.backfill_rows = [("11111111-1111-1111-1111-111111111111", *POINT_A)]
+
+    def run_on(self, day, *argv):
+        with mock.patch.object(base, "AS_OF", day):
+            return self.run_batch(*argv)
+
+    def test_january_holds_rows_and_none_of_them_from_posts(self):
+        january = [r for k, r in self.before.items() if k[3] == "2027-01-01"]
+        self.assertTrue(january)
+        self.assertEqual({r["botmgr_sample_size"] for r in january}, {0})
+
+    def test_february_stops_before_anything_is_written(self):
+        with self.assertRaisesRegex(RuntimeError, "2026-12-01 has rows built from posts"):
+            self.run_on(date(2027, 2, 22))
+        self.assertEqual(self.prop.writes(), [])  # the h3 backfill included
+        self.assertEqual(self.prop.rows(), self.before)
+        self.assertIsNone(self.prop.lock.holder)
+
+    def test_a_second_run_in_january_that_reads_no_post_stops_too(self):
+        with self.assertRaisesRegex(RuntimeError, "--force-delete"):
+            self.run_on(date(2027, 1, 26))
+        self.assertEqual(self.prop.writes(), [])
+        self.assertEqual(self.prop.rows(), self.before)
+
+    def test_forcing_one_month_through_leaves_the_next_run_stopped(self):
+        # No month since December has a row from a post, so December still counts.
+        self.run_on(date(2027, 2, 22), "--force-delete")
+        with self.assertRaisesRegex(RuntimeError, "--force-delete"):
+            self.run_on(date(2027, 3, 29))
+
+    def test_skip_posts_by_hand_is_still_not_stopped(self):
+        self.run_on(date(2027, 2, 22), "--skip-posts")
+        self.assertEqual(self.exit_code, 0)
+        self.assertIn("2027-02-01", {k[3] for k in self.prop.rows()})
 
 
 class ZeroRowWarningTests(BatchCase):

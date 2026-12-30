@@ -34,12 +34,13 @@ _STORED_LISTING_ONLY_KEYS = """
     SELECT zone_id, property_type_id, transaction_type_id FROM public.micro_zone_stats
      WHERE stat_month = %(stat_month)s AND botmgr_sample_size = 0
 """
-# Of the month itself or, while it has no row, of the latest earlier month that has one.
+# Of the latest month, up to the run's own, that has a row built from posts. A month of
+# rows without any says nothing about posts: a run that did not read them leaves such rows.
 _STORED_POST_SAMPLES = """
     SELECT stat_month, property_type_id, transaction_type_id, sum(botmgr_sample_size)
       FROM public.micro_zone_stats
      WHERE stat_month = (SELECT max(stat_month) FROM public.micro_zone_stats
-                          WHERE stat_month <= %(stat_month)s)
+                          WHERE stat_month <= %(stat_month)s AND botmgr_sample_size > 0)
        AND botmgr_sample_size > 0 GROUP BY 1, 2, 3
 """
 _STATS_DELETE_STALE = """
@@ -64,9 +65,9 @@ def check_post_loss(
     """For a run that read posts, before its first write of any kind.
 
     Such a run overwrites and deletes rows that hold posts. The stored side is
-    the month's rows or, while it has none, those of the latest earlier month
-    that has any. Where they hold posts and `rows` holds no post at all, that is
-    taken for a broken read and refused unless `force_delete`. A pair that keeps
+    the rows with posts of the latest month, up to `stat_month`, that has any.
+    Where there are such rows and `rows` holds no post at all, that is taken for
+    a broken read and refused unless `force_delete`. A pair that keeps
     under half its post samples is only warned about: posts do leave the market,
     and one quiet segment must not stop the whole batch.
     """
