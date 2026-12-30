@@ -5,10 +5,12 @@ import unittest
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 
 import h3
 
 from src import micro_zone_batch as mz
+from src import micro_zone_stats_writer as writer
 
 AS_OF = date(2026, 12, 28)
 
@@ -65,7 +67,9 @@ class FakeCursor:
 
     def execute(self, sql, params=None):
         self.conn.log.append(("execute", sql, params))
-        self.result = self.conn.respond(sql, params)
+        # The run lock is always free here.
+        locking = "advisory" in sql or "pg_locks" in sql
+        self.result = [(True,)] if locking else self.conn.respond(sql, params)
 
     def executemany(self, sql, params):
         self.conn.log.append(("executemany", sql, list(params)))
@@ -73,8 +77,13 @@ class FakeCursor:
     def fetchall(self):
         return self.result
 
+    def fetchone(self):
+        return self.result[0] if self.result else None
+
 
 class FakeConn:
+    info = SimpleNamespace(port=5432)
+
     def __init__(self, respond):
         self.respond = respond
         self.log = []
@@ -85,11 +94,18 @@ class FakeConn:
     def commit(self):
         self.log.append(("commit", None, None))
 
+    def rollback(self):
+        self.log.append(("rollback", None, None))
+
 
 class StatsCursor(FakeCursor):
     def execute(self, sql, params=None):
         super().execute(sql, params)
-        if "public.micro_zone_stats" in sql:
+        if "public.micro_zone_stats" not in sql:
+            return
+        if sql.lstrip().startswith("SELECT"):
+            self.result = self.conn.query_stats(sql, params)
+        else:
             self.rowcount = self.conn.run_stats(sql, [params])
 
     def executemany(self, sql, params):
@@ -124,6 +140,14 @@ class StatsDbConn(FakeConn):
     def commit(self):
         super().commit()
         self.db.commit()
+
+    def rollback(self):
+        super().rollback()
+        self.db.rollback()
+
+    def query_stats(self, sql, params):
+        bound = {k: v.isoformat() if isinstance(v, date) else v for k, v in params.items()}
+        return self.db.execute(re.sub(r"%\((\w+)\)s", r":\1", sql), bound).fetchall()
 
     def run_stats(self, sql, params):
         # SQLite has no unnest(): load its arrays into a table under the same alias.
@@ -525,7 +549,7 @@ class LastSampleTests(unittest.TestCase):
         self.assertEqual(len(out), 5)
         for row in out.values():
             self.assertEqual(row["last_sample_at"], newest)
-        sql = " ".join(mz._STATS_UPSERT.split())
+        sql = " ".join(writer._STATS_UPSERT.split())
         self.assertIn("momentum_status, last_sample_at)", sql)
         self.assertIn("%(last_sample_at)s", sql)
         self.assertIn("last_sample_at = EXCLUDED.last_sample_at", sql)
@@ -573,9 +597,11 @@ class StaleRowTests(unittest.TestCase):
         self.run_with(self.here + self.there)
         before = self.conn.keys()
         zone = cell(POINT_A, 9)
-        self.conn.seed(zone, tx=2)  # same zone, transaction type that is gone
-        self.conn.seed(zone, ptype=2)  # same zone, property type that is gone
-        kept = {("h3_9:old", 1, 1, "2026-11-01"), ("h3_9:posts", 1, 1, "2026-12-01")}
+        # A pair with no new row at all keeps its stored rows (PRO-722 item 11).
+        self.conn.seed(zone, tx=2)
+        self.conn.seed(zone, ptype=2)
+        kept = {("h3_9:old", 1, 1, "2026-11-01"), ("h3_9:posts", 1, 1, "2026-12-01"),
+                (zone, 1, 2, "2026-12-01"), (zone, 2, 1, "2026-12-01")}
         self.conn.seed("h3_9:old", month="2026-11-01")
         self.conn.seed("h3_9:posts", botmgr=2)  # built from posts, which this run cannot see
 
@@ -629,8 +655,9 @@ class StaleRowTests(unittest.TestCase):
             self.run_with(self.here + [db_row(noon(10), ptype=2, area=100) for _ in range(3)])
         first_write = next(i for i, (_, sql, _) in enumerate(self.conn.log)
                            if sql and "INSERT INTO public.micro_zone" in sql)
-        self.assertNotIn("commit", [kind for kind, _, _ in self.conn.log[first_write:]])
-        self.conn.db.rollback()  # what psycopg's `with connect()` does on an error
+        ends = [kind for kind, _, _ in self.conn.log[first_write:]
+                if kind in ("commit", "rollback")]
+        self.assertEqual(ends[0], "rollback")
         self.assertEqual(self.conn.keys(), before)
 
 

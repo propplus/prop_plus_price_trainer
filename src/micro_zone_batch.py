@@ -1,10 +1,16 @@
-"""Micro-Zone batch: fill H3 cells and price statistics per zone from PropPlus listings.
+"""Micro-Zone batch: H3 cells and price statistics per zone.
 
-Writes `properties.h3_res7/8/9`, `public.micro_zones` and `public.micro_zone_stats`
-through SUPABASE_DB_URL_SERVICE. Rules: PropPlus
+Samples are PropPlus listings and, when BOT_MGR_DB_URL_READONLY is set and
+`--skip-posts` is not given, BotManager posts. Writes `properties.h3_res7/8/9`,
+`public.micro_zones` and `public.micro_zone_stats` through
+SUPABASE_DB_URL_SERVICE. Rules: PropPlus
 `docs/epics/micro-zone/design-rev3.1.md` §1.1, §3.3, §3.5 and `spec.md` Decisions.
 
-    uv run python -m src.micro_zone_batch --window-months 6 --shrinkage-k 15
+    uv run python -m src.micro_zone_batch --window-months 6 --shrinkage-k 15 --post-weight 0.7
+
+Exit status: 0 done; 1 an error or a refusal (see the log); 2 bad arguments;
+3 (`EXIT_OLD_ROWS_KEPT`) the new stats are committed, but the 50% guard kept old
+rows of some pair, so the month mixes new and old rows.
 """
 
 from __future__ import annotations
@@ -14,21 +20,21 @@ import logging
 import math
 import os
 from collections import Counter, defaultdict
-from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from itertools import groupby
 from operator import itemgetter
 from typing import Any
-from zoneinfo import ZoneInfo
 
 import h3
 import numpy as np
 import pandas as pd
 import psycopg
 
-log = logging.getLogger("micro_zone_batch")
+from . import botmgr_posts_loader, micro_zone_lock
+from .micro_zone_sample import BANGKOK, Listing, effective_size, local_date, weighted_median
+from .micro_zone_stats_writer import STAT_COLUMNS, check_post_loss, write_stats
 
-BANGKOK = ZoneInfo("Asia/Bangkok")
+log = logging.getLogger("micro_zone_batch")
 
 # One geographic tree, finest level first. Each property type computes (and
 # borrows through) only its own levels.
@@ -48,42 +54,11 @@ SALE_PPSM_BOUNDS = {1: (10_000, 1_000_000), 2: (5_000, 500_000), 3: (100, 2_000_
 RENT_PPSM_BOUNDS = (30, 5_000)
 
 N_MIN = 3.0
+POST_WEIGHT = 0.7  # a listing weighs 1.0
 # Under 20 samples a 5% tail is less than one row, so there is nothing to trim.
 TRIM_MIN_SAMPLES = 20
-
-STAT_COLUMNS = (
-    "zone_id property_type_id transaction_type_id stat_month "
-    "raw_median_ppsm shrunk_median_ppsm mad_ppsm p10_ppsm p25_ppsm p75_ppsm p90_ppsm "
-    "sample_size propplus_sample_size botmgr_sample_size effective_sample_size "
-    "shrinkage_weight shrinkage_k list_to_close_ratio ratio_source calibrated_ppsm "
-    "dom_median_days price_cut_rate absorption_rate quality_grade momentum_status "
-    "last_sample_at"
-).split()
-
-
-@dataclass(frozen=True)
-class Listing:
-    property_type_id: int
-    transaction_type_id: int
-    price: float
-    area_sqm: float | None
-    first_listed_at: datetime  # timezone-aware
-    closed: date | None  # None = still on the market
-    price_cut: bool
-    lat: float
-    lng: float
-    project_id: str | None
-    subdistrict_code: int | None
-    district_code: int | None
-    province_code: int | None
-
-    @property
-    def first_listed(self) -> date:
-        return _local_date(self.first_listed_at)
-
-    @property
-    def ppsm(self) -> float:
-        return self.price / self.area_sqm
+# The stats are committed, but the month still holds rows from an earlier run.
+EXIT_OLD_ROWS_KEPT = 3
 
 
 def within_bounds(x: Listing) -> bool:
@@ -111,7 +86,7 @@ def shrink(n: float, raw: float | None, parent: float | None, k: float) -> tuple
 
 
 def has_new_sample(last_sample_at: datetime | None, as_of: date) -> bool:
-    return last_sample_at is not None and (as_of - _local_date(last_sample_at)).days <= 90
+    return last_sample_at is not None and (as_of - local_date(last_sample_at)).days <= 90
 
 
 def quality_grade(n: float, mad: float | None, raw: float | None, has_new_sample: bool) -> str:
@@ -125,18 +100,27 @@ def quality_grade(n: float, mad: float | None, raw: float | None, has_new_sample
     return "C"
 
 
-def momentum(recent: list[float], previous: list[float], price_cut_rate: float | None) -> str:
-    if len(recent) < N_MIN or len(previous) < N_MIN:
+def momentum(
+    recent: list[float],
+    previous: list[float],
+    price_cut_rate: float | None,
+    recent_weights: list[float] | None = None,  # None = every sample weighs 1
+    previous_weights: list[float] | None = None,
+) -> str:
+    recent_weights = recent_weights or [1.0] * len(recent)
+    previous_weights = previous_weights or [1.0] * len(previous)
+    recent_n, previous_n = effective_size(recent_weights), effective_size(previous_weights)
+    if recent_n < N_MIN or previous_n < N_MIN:
         return "insufficient"
     # Whole satang, so that exactly -3% and +3% are not lost to float error.
-    now = round(float(np.median(recent)) * 100)
-    before = round(float(np.median(previous)) * 100)
+    now = round(weighted_median(recent, recent_weights) * 100)
+    before = round(weighted_median(previous, previous_weights) * 100)
     if now * 100 <= before * 97:
         return "down"
     if now * 100 >= before * 103:
         confirmed = (
-            len(recent) >= 10
-            and len(previous) >= 10
+            recent_n >= 10
+            and previous_n >= 10
             and price_cut_rate is not None
             and price_cut_rate <= 0.20
         )
@@ -249,23 +233,34 @@ def compute(
     listings: list[Listing],
     as_of: date,
     *,
+    posts: list[Listing] | None = None,
+    post_weight: float = POST_WEIGHT,
     window_months: int = 6,
     shrinkage_k: float = 15.0,
 ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    """Zones and `micro_zone_stats` rows for the month of `as_of`."""
+    """Zones and `micro_zone_stats` rows for the month of `as_of`.
+
+    `posts` must already be free of copies of `listings`.
+    """
     since = months_before(as_of, window_months)
-    listings = [x for x in listings if within_bounds(x)]
-    zones = build_zones(listings)
+    priced = [x for x in listings + (posts or []) if within_bounds(x)]
+    zones = build_zones(priced)
+
+    def weigh(found: list[Listing]) -> list[float]:
+        return [post_weight if x.from_post else 1.0 for x in found]
 
     samples: dict[tuple, list[Listing]] = defaultdict(list)  # newly listed: prices
     on_market: dict[tuple, list[Listing]] = defaultdict(list)  # lifecycle signals
-    for x in listings:
+    for x in priced:
         for level, code in zone_keys(x).items():
             if level not in TYPE_LEVELS[x.property_type_id]:
                 continue
             key = (f"{level}:{code}", x.property_type_id, x.transaction_type_id)
             if since <= x.first_listed <= as_of:
                 samples[key].append(x)
+            # DOM, absorption and price cuts come from PropPlus listings alone.
+            if x.from_post:
+                continue
             if x.first_listed <= as_of and (x.closed is None or x.closed >= since):
                 on_market[key].append(x)
 
@@ -282,12 +277,14 @@ def compute(
             low, high = np.percentile([x.ppsm for x in reference], [5, 95])
             found = [x for x in found if low <= x.ppsm <= high]
 
-        n = len(found)
+        weights = weigh(found)
+        n = effective_size(weights)
         prices = np.array([x.ppsm for x in found])
         raw = mad = p10 = p25 = p75 = p90 = None
         if n >= N_MIN:
-            raw = _money(np.median(prices))
-            mad = _money(np.median(np.abs(prices - np.median(prices))))
+            median = weighted_median(prices, weights)
+            raw = _money(median)
+            mad = _money(weighted_median(np.abs(prices - median), weights))
             p10, p25, p75, p90 = (_money(v) for v in np.percentile(prices, [10, 25, 75, 90]))
         parent_estimate = _nearest_ancestor(zones, zone_id, key[1:], estimates)
         weight, estimate = shrink(n, raw, parent_estimate, shrinkage_k)
@@ -298,18 +295,20 @@ def compute(
         dom, price_cut_rate, absorption = lifecycle(on_market[key], as_of)
         ratio = LIST_TO_CLOSE_RATIO[property_type_id]
         last_sample_at = max((x.first_listed_at for x in found), default=None)
+        from_posts = sum(x.from_post for x in found)
+        recent = [x for x in found if x.first_listed >= recent_from]
+        previous = [x for x in found if previous_from <= x.first_listed < recent_from]
         values = (
             zone_id, property_type_id, transaction_type_id, as_of.replace(day=1),
             raw, _money(estimate), mad,
             p10, p25, p75, p90,
-            n, n, 0, n,
+            len(found), len(found) - from_posts, from_posts, n,
             _ratio(weight), shrinkage_k, ratio, "default",
             _money(estimate * ratio), _money(dom), _ratio(price_cut_rate), _ratio(absorption),
             quality_grade(n, mad, raw, has_new_sample(last_sample_at, as_of)),
             momentum(
-                [x.ppsm for x in found if x.first_listed >= recent_from],
-                [x.ppsm for x in found if previous_from <= x.first_listed < recent_from],
-                price_cut_rate,
+                [x.ppsm for x in recent], [x.ppsm for x in previous], price_cut_rate,
+                weigh(recent), weigh(previous),
             ),
             last_sample_at,
         )
@@ -383,17 +382,13 @@ _LISTINGS_SELECT = """
 """
 
 
-def _local_date(value: datetime) -> date:
-    return value.astimezone(BANGKOK).date()
-
-
 def to_listing(row: tuple) -> Listing:
     (property_type_id, transaction_type_id, price, area, status, first_listed_at, closed_at,
      price_cut, project_id, lat, lng, sub, district, province) = row
     closed = None
     if status == "closed":
         # A closed row without a date cannot be placed in time: treat it as long gone.
-        closed = _local_date(closed_at) if closed_at else date.min
+        closed = local_date(closed_at) if closed_at else date.min
     return Listing(
         property_type_id, transaction_type_id, float(price),
         None if area is None else float(area),
@@ -402,16 +397,18 @@ def to_listing(row: tuple) -> Listing:
     )
 
 
-def load_listings(conn: Any, as_of: date, window_months: int) -> list[Listing]:
+def sample_window(as_of: date, window_months: int) -> tuple[datetime, datetime]:
+    """[start, end) of the run's window, at Bangkok midnights."""
     def midnight(day: date) -> datetime:
         return datetime.combine(day, time(), BANGKOK)
 
-    params = {
-        "since": midnight(months_before(as_of, window_months)),
-        "until": midnight(as_of + timedelta(days=1)),
-    }
+    return midnight(months_before(as_of, window_months)), midnight(as_of + timedelta(days=1))
+
+
+def load_listings(conn: Any, as_of: date, window_months: int) -> list[Listing]:
+    since, until = sample_window(as_of, window_months)
     with conn.cursor() as cur:
-        cur.execute(_LISTINGS_SELECT, params)
+        cur.execute(_LISTINGS_SELECT, {"since": since, "until": until})
         return [to_listing(row) for row in cur.fetchall()]
 
 
@@ -465,40 +462,6 @@ def write_zones(conn: Any, zones: dict[str, dict[str, Any]]) -> None:
             cur.executemany(_ZONE_UPSERT.format(source=_ZONE_SOURCES[level]), list(group))
 
 
-_STATS_UPSERT = f"""
-    INSERT INTO public.micro_zone_stats ({", ".join(STAT_COLUMNS)})
-    VALUES ({", ".join(f"%({c})s" for c in STAT_COLUMNS)})
-    ON CONFLICT (zone_id, property_type_id, transaction_type_id, stat_month) DO UPDATE SET
-        {", ".join(f"{c} = EXCLUDED.{c}" for c in STAT_COLUMNS[4:])}, computed_at = NOW()
-"""
-# Only rows built from sources this run read may be deleted. It reads PropPlus
-# listings alone, so rows holding BotManager posts stay (PRO-722 widens this).
-_STATS_DELETE_STALE = """
-    DELETE FROM public.micro_zone_stats AS s
-     WHERE s.stat_month = %(stat_month)s AND s.botmgr_sample_size = 0
-       AND NOT EXISTS (
-           SELECT 1
-             FROM unnest(%(zone_id)s::text[], %(property_type_id)s::smallint[],
-                         %(transaction_type_id)s::smallint[])
-                  AS k(zone_id, property_type_id, transaction_type_id)
-            WHERE k.zone_id = s.zone_id AND k.property_type_id = s.property_type_id
-              AND k.transaction_type_id = s.transaction_type_id)
-"""
-
-
-def write_stats(conn: Any, rows: list[dict[str, Any]]) -> None:
-    """Make `rows` the month's stats, inside the caller's transaction."""
-    if not rows:
-        # Far more likely a broken or partial read than a market with nothing in it.
-        log.warning("no stat rows computed: this month's stats are left as they are")
-        return
-    keys = {column: [row[column] for row in rows] for column in STAT_COLUMNS[:3]}
-    with conn.cursor() as cur:
-        cur.executemany(_STATS_UPSERT, rows)
-        cur.execute(_STATS_DELETE_STALE, {"stat_month": rows[0]["stat_month"], **keys})
-        log.info("%d stale stat rows deleted", cur.rowcount)
-
-
 def run_batch(
     conn: Any,
     as_of: date,
@@ -506,14 +469,40 @@ def run_batch(
     window_months: int = 6,
     shrinkage_k: float = 15.0,
     batch_size: int = 500,
-) -> None:
-    log.info("h3 backfill: %d properties", backfill_h3(conn, batch_size))
-    listings = load_listings(conn, as_of, window_months)
-    zones, rows = compute(listings, as_of, window_months=window_months, shrinkage_k=shrinkage_k)
-    write_zones(conn, zones)
-    write_stats(conn, rows)
-    conn.commit()
+    bot_mgr_url: str | None = None,  # None = posts are not read
+    post_weight: float = POST_WEIGHT,
+    force_delete: bool = False,
+) -> bool:
+    """Returns True if old rows of the month were kept beside the new ones."""
+    with micro_zone_lock.run_lock(conn):
+        # All of BotManager is read, and its access checked, before PropPlus is written.
+        posts = None
+        if bot_mgr_url:
+            window = sample_window(as_of, window_months)
+            posts = botmgr_posts_loader.read_posts(bot_mgr_url, *window)
+        listings = load_listings(conn, as_of, window_months)
+        kept = []
+        if posts is not None:
+            kept = botmgr_posts_loader.drop_duplicates(posts, listings)
+            log.info("%d posts read, %d left after duplicates", len(posts), len(kept))
+            kept = botmgr_posts_loader.locate(conn, kept)
+        zones, rows = compute(
+            listings, as_of, posts=kept, post_weight=post_weight,
+            window_months=window_months, shrinkage_k=shrinkage_k,
+        )
+        stat_month = as_of.replace(day=1)
+        if posts is not None:
+            check_post_loss(conn, rows, stat_month, force_delete=force_delete)
+        # The first write of the run, so that a refusal above leaves nothing behind.
+        # `compute` takes its cells from the coordinates, not from these columns.
+        log.info("h3 backfill: %d properties", backfill_h3(conn, batch_size))
+        micro_zone_lock.assert_held(conn)
+        write_zones(conn, zones)
+        kept_old = write_stats(conn, rows, stat_month,
+                               read_posts=posts is not None, force_delete=force_delete)
+        conn.commit()
     log.info("%d listings -> %d zones, %d stat rows", len(listings), len(zones), len(rows))
+    return kept_old
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -523,25 +512,46 @@ def main(argv: list[str] | None = None) -> None:
             raise argparse.ArgumentTypeError("must be a positive integer")
         return value
 
+    def weight(text: str) -> float:
+        value = float(text)
+        if not 0 < value < math.inf:
+            raise argparse.ArgumentTypeError("must be a positive number")
+        return value
+
     parser = argparse.ArgumentParser(description="PropPlus Micro-Zone batch")
     parser.add_argument("--window-months", type=positive, default=6)
     parser.add_argument("--shrinkage-k", type=float, default=15.0)
     parser.add_argument("--backfill-batch-size", type=positive, default=500)
+    parser.add_argument("--post-weight", type=weight, default=POST_WEIGHT)
+    parser.add_argument("--skip-posts", action="store_true",
+                        help="use PropPlus listings only; BotManager is not contacted")
+    parser.add_argument("--force-delete", action="store_true",
+                        help="delete stale rows even when a type has under half its stored "
+                             "rows, and replace a month built with posts by one without any")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
     url = os.environ.get("SUPABASE_DB_URL_SERVICE")
     if not url:
         raise RuntimeError("missing required env var: SUPABASE_DB_URL_SERVICE")
+    bot_mgr_url = None if args.skip_posts else os.environ.get("BOT_MGR_DB_URL_READONLY") or None
+    if not bot_mgr_url:
+        log.info("BotManager posts are not read in this run")
     # No server-side prepared statements: they break on a transaction pooler.
     with psycopg.connect(url, prepare_threshold=None) as conn:
-        run_batch(
+        kept_old = run_batch(
             conn,
             datetime.now(BANGKOK).date(),
             window_months=args.window_months,
             shrinkage_k=args.shrinkage_k,
             batch_size=args.backfill_batch_size,
+            bot_mgr_url=bot_mgr_url,
+            post_weight=args.post_weight,
+            force_delete=args.force_delete,
         )
+    if kept_old:
+        log.warning("exit status %d: this month's stats mix new and old rows", EXIT_OLD_ROWS_KEPT)
+        raise SystemExit(EXIT_OLD_ROWS_KEPT)
 
 
 if __name__ == "__main__":
