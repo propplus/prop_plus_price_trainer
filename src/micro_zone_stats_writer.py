@@ -30,10 +30,17 @@ _STORED_COUNTS = """
     SELECT property_type_id, transaction_type_id, count(*) FROM public.micro_zone_stats
      WHERE stat_month = %(stat_month)s GROUP BY 1, 2
 """
+_STORED_LISTING_ONLY_KEYS = """
+    SELECT zone_id, property_type_id, transaction_type_id FROM public.micro_zone_stats
+     WHERE stat_month = %(stat_month)s AND botmgr_sample_size = 0
+"""
+# Of the month itself or, while it has no row, of the latest earlier month that has one.
 _STORED_POST_SAMPLES = """
-    SELECT property_type_id, transaction_type_id, sum(botmgr_sample_size)
+    SELECT stat_month, property_type_id, transaction_type_id, sum(botmgr_sample_size)
       FROM public.micro_zone_stats
-     WHERE stat_month = %(stat_month)s AND botmgr_sample_size > 0 GROUP BY 1, 2
+     WHERE stat_month = (SELECT max(stat_month) FROM public.micro_zone_stats
+                          WHERE stat_month <= %(stat_month)s)
+       AND botmgr_sample_size > 0 GROUP BY 1, 2, 3
 """
 _STATS_DELETE_STALE = """
     DELETE FROM public.micro_zone_stats AS s
@@ -56,11 +63,12 @@ def check_post_loss(
 ) -> None:
     """For a run that read posts, before its first write of any kind.
 
-    Such a run overwrites and deletes rows that hold posts. Where the month has
-    them and `rows` holds no post at all, that is taken for a broken read and
-    refused unless `force_delete`. A pair that keeps under half its post samples
-    is only warned about: posts do leave the market, and one quiet segment must
-    not stop the whole batch.
+    Such a run overwrites and deletes rows that hold posts. The stored side is
+    the month's rows or, while it has none, those of the latest earlier month
+    that has any. Where they hold posts and `rows` holds no post at all, that is
+    taken for a broken read and refused unless `force_delete`. A pair that keeps
+    under half its post samples is only warned about: posts do leave the market,
+    and one quiet segment must not stop the whole batch.
     """
     with conn.cursor() as cur:
         cur.execute(_STORED_POST_SAMPLES, {"stat_month": stat_month})
@@ -68,17 +76,17 @@ def check_post_loss(
     new: Counter = Counter()
     for r in rows:
         new[r["property_type_id"], r["transaction_type_id"]] += r["botmgr_sample_size"]
-    for property_type_id, transaction_type_id, old in sorted(stored):
+    for month, property_type_id, transaction_type_id, old in sorted(stored):
         count = new[property_type_id, transaction_type_id]
         if count * 2 < old:
             log.warning(
                 "property_type_id=%d transaction_type_id=%d: post samples summed over the "
-                "month's rows fall from %d to %d, under 50%%: check the BotManager read",
-                property_type_id, transaction_type_id, old, count,
+                "rows of %s fall from %d to %d, under 50%%: check the BotManager read",
+                property_type_id, transaction_type_id, month, old, count,
             )
     if stored and not any(new.values()) and not force_delete:
         raise RuntimeError(
-            f"{stat_month} has rows built from posts and this run has none: nothing written. "
+            f"{stored[0][0]} has rows built from posts and this run has none: nothing written. "
             "Check the BotManager read, or pass --force-delete if the posts really are gone"
         )
 
@@ -96,10 +104,12 @@ def write_stats(
     A (property type, transaction type) pair with fewer than half as many new
     rows as stored ones keeps all of them unless `force_delete`: that is far
     more likely a broken or partial read than a change in the market. Returns
-    True if any pair's rows were kept that way, so the month mixes new and old
-    rows.
+    True if rows that should have gone were kept that way, so the month mixes
+    new and old rows. A run that did not read posts only ever deletes rows
+    without posts: a pair with none of those left over has nothing to report.
     """
     new = Counter((r["property_type_id"], r["transaction_type_id"]) for r in rows)
+    new_keys = {tuple(r[column] for column in STAT_COLUMNS[:3]) for r in rows}
     keys = {column: [row[column] for row in rows] for column in STAT_COLUMNS[:3]}
     deleted = 0
     kept_old = False
@@ -107,6 +117,8 @@ def write_stats(
         # Counted before the upsert, or this run's own rows would pad the stored ones.
         cur.execute(_STORED_COUNTS, {"stat_month": stat_month})
         stored = cur.fetchall()
+        cur.execute(_STORED_LISTING_ONLY_KEYS, {"stat_month": stat_month})
+        left_over = {key[1:] for key in map(tuple, cur.fetchall()) if key not in new_keys}
         cur.executemany(_STATS_UPSERT if read_posts else _STATS_UPSERT + _KEEP_POST_ROWS, rows)
         if not read_posts and rows and cur.rowcount < len(rows):
             log.info("%d rows that hold posts left unchanged: posts were not read",
@@ -114,12 +126,14 @@ def write_stats(
         for property_type_id, transaction_type_id, old in sorted(stored):
             count = new[property_type_id, transaction_type_id]
             if count * 2 < old and not force_delete:
-                log.warning(
-                    "property_type_id=%d transaction_type_id=%d: %d new rows against %d stored, "
-                    "under 50%%, so none of this pair's rows are deleted (--force-delete overrides)",
-                    property_type_id, transaction_type_id, count, old,
-                )
-                kept_old = True
+                if read_posts or (property_type_id, transaction_type_id) in left_over:
+                    log.warning(
+                        "property_type_id=%d transaction_type_id=%d: %d new rows against %d "
+                        "stored, under 50%%, so none of this pair's rows are deleted "
+                        "(--force-delete overrides)",
+                        property_type_id, transaction_type_id, count, old,
+                    )
+                    kept_old = True
                 continue
             cur.execute(_STATS_DELETE_STALE, {
                 "stat_month": stat_month, "read_posts": read_posts,

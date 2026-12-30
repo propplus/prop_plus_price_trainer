@@ -9,8 +9,8 @@ SUPABASE_DB_URL_SERVICE. Rules: PropPlus
     uv run python -m src.micro_zone_batch --window-months 6 --shrinkage-k 15 --post-weight 0.7
 
 Exit status: 0 done; 1 an error or a refusal (see the log); 2 bad arguments;
-3 (`EXIT_OLD_ROWS_KEPT`) the new stats are committed, but the 50% guard kept old
-rows of some pair, so the month mixes new and old rows.
+3 (`EXIT_OLD_ROWS_KEPT`) the new stats are committed, but the 50% guard kept rows
+of some pair that should have been deleted, so the month mixes new and old rows.
 """
 
 from __future__ import annotations
@@ -491,6 +491,9 @@ def run_batch(
             window_months=window_months, shrinkage_k=shrinkage_k,
         )
         stat_month = as_of.replace(day=1)
+        if not rows:
+            log.warning("0 stat rows computed for %s from %d listings and %d posts",
+                        stat_month, len(listings), len(kept))
         if posts is not None:
             check_post_loss(conn, rows, stat_month, force_delete=force_delete)
         # The first write of the run, so that a refusal above leaves nothing behind.
