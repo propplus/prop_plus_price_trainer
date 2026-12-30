@@ -38,16 +38,35 @@ python -m src.micro_zone_batch
 ```
 
 Posts are read only when `BOT_MGR_DB_URL_READONLY` is set, and only as
-`propplus_micro_zone_reader` with its `USING (true)` policies. A run that read
-posts and has none, in a month that already has rows built from posts, writes
-nothing. `--force-delete` overrides that and the 50% delete guard.
+`propplus_micro_zone_reader` with its `USING (true)` policies.
+
+A run that read posts is compared with the month's stored rows. While the month
+has none, such as the first run after a month turns, it is compared with the
+latest earlier month that has rows. If that month has rows built from posts and
+this run has none, nothing is written. A property and transaction type that
+keeps under half of its post samples is only warned about. A month to compare
+with that has no rows from posts, or an empty table, stops nothing.
+`--force-delete` overrides the refusal and the 50% delete guard.
+
+A run that computes no stat row at all logs a warning. That alone does not
+change the exit status.
 
 | Exit status | Meaning |
 |---|---|
-| 0 | Done: the month's stats are the new ones. A `--skip-posts` run leaves rows that hold posts as they were. |
+| 0 | Done: the month's stats are the new ones. A run that did not read posts (`--skip-posts`, or no BotManager URL) leaves rows that hold posts as they were. |
 | 1 | An error or a refusal, named in the log. No stats were committed; `h3_res*` backfill batches that had already committed stay. |
 | 2 | Bad arguments: nothing was connected to. |
-| 3 | The new stats are committed, but some property and transaction type had under half as many new rows as stored ones, so none of its old rows were deleted. The month mixes new and old rows: check the log. |
+| 3 | The new stats are committed, but some property and transaction type had under half as many new rows as stored ones, so none of its old rows were deleted. The month mixes new and old rows: check the log. A run that did not read posts ends this way only if rows without posts were left that it would have deleted. |
+
+### Scheduled run
+
+`scripts/run-micro-zone-scheduled.sh` is the command for a scheduler. It calls
+the batch once from the repo root, never retries, never adds `--force-delete`,
+and ends with the batch's exit status. Its last line on stderr says `OK` (0),
+`COMMITTED with old rows left` (3: the stats are stored, so do not treat it as
+exit 1) or `FAILED` (anything else). Arguments replace the whole default
+command, `uv run python -m src.micro_zone_batch`. This repo installs no
+schedule for it.
 
 ## Docker
 

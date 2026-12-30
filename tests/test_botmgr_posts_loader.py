@@ -668,13 +668,6 @@ class PostLossTests(BatchCase):
                 self.assertTrue(holding)
                 self.assertEqual({k: rows[k] for k in holding}, holding)
 
-    def test_posts_of_another_month_do_not_stop_the_run(self):
-        self.prop.db.execute("UPDATE public.micro_zone_stats SET stat_month = '2026-11-01'")
-        self.prop.db.commit()
-        self.lose_posts()
-        rows = self.run_batch()
-        self.assertEqual(self.province(rows)["botmgr_sample_size"], 0)
-
     def test_a_pair_that_loses_over_half_its_post_samples_is_warned_about(self):
         def sale(n):
             return [post(ppsm=140_000, match="no_match") for _ in range(n)]
@@ -696,6 +689,231 @@ class PostLossTests(BatchCase):
         self.assertNotIn("transaction_type_id=1", text)
         self.assertNotIn("secret", text)
         self.assertEqual(self.province(rows, tx=2)["botmgr_sample_size"], 5)  # still written
+
+
+class NewMonthPostLossTests(BatchCase):
+    """A month without rows yet is compared with the latest earlier month that has rows."""
+
+    def setUp(self):
+        super().setUp()
+        self.prop.listing_rows = [listed() for _ in range(3)]
+        self.bot.add(*[post(ppsm=140_000, match="no_match") for _ in range(10)])
+        self.run_batch()
+        self.move(MONTH, "2026-11-01")
+        self.before = self.prop.rows()
+        self.prop.log.clear()
+
+    def move(self, old, new):
+        self.prop.db.execute(
+            "UPDATE public.micro_zone_stats SET stat_month = ? WHERE stat_month = ?", (new, old))
+        self.prop.db.commit()
+
+    def lose_posts(self, keep=0):
+        self.bot.db.execute("DELETE FROM public.posts")
+        self.bot.db.execute("DELETE FROM public.post_propplus_matches")
+        self.bot.add(*[post(ppsm=140_000, match="no_match") for _ in range(keep)])
+
+    def months(self):
+        return {k[3] for k in self.prop.rows()}
+
+    def assert_stopped(self):
+        before = self.prop.rows()
+        self.prop.log.clear()
+        self.prop.backfill_rows = [("11111111-1111-1111-1111-111111111111", *POINT_A)]
+        with self.assertRaisesRegex(RuntimeError, "--force-delete"):
+            self.run_batch()
+        self.assertEqual(self.prop.writes(), [])  # the h3 backfill included
+        self.assertEqual(self.prop.rows(), before)
+        self.assertIsNone(self.prop.lock.holder)
+
+    def test_no_post_read_stops_before_anything_is_written(self):
+        self.lose_posts()
+        self.assert_stopped()
+
+    def test_the_latest_month_with_rows_counts_however_far_back(self):
+        self.move("2026-11-01", "2026-09-01")
+        self.lose_posts()
+        self.assert_stopped()
+
+    def test_only_the_latest_month_with_rows_counts(self):
+        # October holds posts, November holds rows of listings alone.
+        self.move("2026-11-01", "2026-10-01")
+        self.prop.seed("h3_9:listings-only", month="2026-11-01")
+        self.lose_posts()
+        self.run_batch()
+        self.assertEqual(self.exit_code, 0)
+        self.assertIn(MONTH, self.months())
+
+    def test_the_latest_month_holds_posts_and_an_older_one_none(self):
+        self.prop.seed("h3_9:listings-only", month="2026-10-01")
+        self.lose_posts()
+        self.assert_stopped()
+
+    def test_a_month_that_has_rows_is_compared_with_itself(self):
+        self.prop.seed("h3_9:listings-only")  # December
+        self.lose_posts()
+        self.run_batch()
+        self.assertEqual(self.exit_code, 0)
+
+    def test_a_later_month_is_not_looked_at(self):
+        self.move("2026-11-01", "2027-01-01")
+        self.lose_posts()
+        self.run_batch()
+        self.assertEqual(self.exit_code, 0)
+
+    def test_an_empty_table_stops_nothing(self):
+        self.prop.db.execute("DELETE FROM public.micro_zone_stats")
+        self.prop.db.commit()
+        self.lose_posts()
+        self.run_batch()
+        self.assertEqual(self.exit_code, 0)
+        self.assertEqual(self.months(), {MONTH})
+
+    def test_force_delete_writes_the_new_month_and_leaves_the_earlier_one(self):
+        self.lose_posts()
+        rows = self.run_batch("--force-delete")
+        self.assertEqual(self.exit_code, 0)
+        self.assertEqual(self.months(), {MONTH, "2026-11-01"})
+        self.assertEqual({k: r for k, r in rows.items() if k[3] != MONTH}, self.before)
+
+    def test_under_half_the_earlier_months_posts_is_warned_about_and_written(self):
+        self.lose_posts(keep=4)
+        with self.assertLogs(level="WARNING") as logs:
+            rows = self.run_batch()
+        text = "\n".join(logs.output)
+        # Five rows count every post: 50 samples then, 20 now.
+        self.assertRegex(text, r"property_type_id=1 transaction_type_id=1.*\b50\b.*\b20\b")
+        self.assertIn("2026-11-01", text)
+        self.assertEqual(self.exit_code, 0)
+        self.assertEqual(self.province(rows)["botmgr_sample_size"], 4)
+
+    def test_half_the_earlier_months_posts_is_not_warned_about(self):
+        self.lose_posts(keep=5)
+        with self.assertNoLogs(level="WARNING"):
+            self.run_batch()
+
+    def test_a_run_that_does_not_read_posts_is_not_stopped(self):
+        self.lose_posts()
+        for argv, bot in ((("--skip-posts",), True), ((), False)):
+            with self.subTest(argv=argv, bot=bot):
+                self.run_batch(*argv, bot=bot)
+                self.assertEqual(self.exit_code, 0)
+                self.assertIn(MONTH, self.months())
+
+
+class ZeroRowWarningTests(BatchCase):
+    MESSAGE = "0 stat rows"
+
+    def warned(self, *argv, bot=True):
+        """How many warnings said that the run computed no stat row."""
+        with self.assertLogs(level="INFO") as logs:
+            self.run_batch(*argv, bot=bot)
+        return sum(r.levelname == "WARNING" and self.MESSAGE in r.getMessage()
+                   for r in logs.records)
+
+    def test_warned_once_when_the_table_is_empty(self):
+        for case, listings in (("nothing read", 0), ("too little for a row", 2)):
+            for argv, bot in (((), True), (("--skip-posts",), True), ((), False)):
+                with self.subTest(case=case, argv=argv, bot=bot):
+                    self.fresh()
+                    self.prop.listing_rows = [listed() for _ in range(listings)]
+                    self.assertEqual(self.warned(*argv, bot=bot), 1)
+                    self.assertEqual(self.prop.rows(), {})
+                    self.assertEqual(self.exit_code, 0)
+
+    def test_warned_once_when_the_month_has_rows_and_the_guard_still_sets_the_status(self):
+        for i in range(2):
+            self.prop.seed(f"h3_9:old-{i}")
+            self.prop.seed(f"h3_9:old-{i}", tx=2)  # two pairs, still one warning
+        self.assertEqual(self.warned(), 1)
+        self.assertEqual(self.exit_code, 3)
+        self.assertEqual(len(self.prop.rows()), 4)
+        self.assertEqual(self.warned("--force-delete"), 1)
+        self.assertEqual(self.exit_code, 0)
+
+    def test_warned_once_when_the_run_is_then_refused(self):
+        self.prop.seed("h3_9:old", botmgr=4)
+        with self.assertLogs(level="WARNING") as logs, \
+                self.assertRaisesRegex(RuntimeError, "--force-delete"):
+            self.run_batch()
+        self.assertEqual(sum(self.MESSAGE in line for line in logs.output), 1)
+
+    def test_not_warned_when_there_are_rows(self):
+        self.prop.listing_rows = [listed() for _ in range(3)]
+        self.assertEqual(self.warned(), 0)
+
+
+class SkipPostsExitTests(BatchCase):
+    """Runs that read no posts: exit 3 only for listing-only rows that should have gone.
+
+    Three condo listings make 5 rows for the pair (1, 1), against 11 seeded ones: under half.
+    """
+
+    MODES = ((("--skip-posts",), True), ((), False))
+
+    def arrange(self):
+        self.fresh()
+        self.prop.listing_rows = [listed() for _ in range(3)]
+        for i in range(11):
+            self.prop.seed(f"h3_9:posts-{i}", botmgr=4)
+
+    def assert_clean(self, argv, bot):
+        before = self.prop.rows()
+        with self.assertNoLogs(level="WARNING"):
+            rows = self.run_batch(*argv, bot=bot)
+        self.assertEqual(self.exit_code, 0)
+        self.assertEqual({k: rows[k] for k in before if before[k]["botmgr_sample_size"]},
+                         {k: r for k, r in before.items() if r["botmgr_sample_size"]})
+
+    def test_only_rows_with_posts_left_over_is_status_0(self):
+        for argv, bot in self.MODES:
+            with self.subTest(argv=argv, bot=bot):
+                self.arrange()
+                self.assert_clean(argv, bot)
+
+    def test_listing_only_rows_that_were_all_recomputed_are_status_0(self):
+        for argv, bot in self.MODES:
+            with self.subTest(argv=argv, bot=bot):
+                self.arrange()
+                self.run_batch(*argv, bot=bot)  # writes the 5 listing-only rows
+                self.assert_clean(argv, bot)
+
+    def test_a_stale_listing_only_row_of_another_month_does_not_count(self):
+        self.arrange()
+        self.prop.seed("h3_9:gone", month="2026-11-01")
+        self.assert_clean(("--skip-posts",), True)
+
+    def test_one_listing_only_row_left_over_is_status_3(self):
+        for argv, bot in self.MODES:
+            with self.subTest(argv=argv, bot=bot):
+                self.arrange()
+                self.prop.seed("h3_9:gone")
+                with self.assertLogs(level="WARNING"):
+                    rows = self.run_batch(*argv, bot=bot)
+                self.assertEqual(self.exit_code, 3)
+                self.assertIn(("h3_9:gone", 1, 1, MONTH), rows)
+
+    def test_each_pair_is_judged_and_one_left_over_is_enough(self):
+        for left, clean in ((1, 2), (2, 1)):
+            with self.subTest(left_over_in_transaction_type=left):
+                self.arrange()
+                for i in range(11):
+                    self.prop.seed(f"h3_9:other-{i}", tx=2, botmgr=4)
+                self.prop.seed("h3_9:gone", tx=left)
+                with self.assertLogs(level="WARNING") as logs:
+                    self.run_batch("--skip-posts")
+                text = "\n".join(logs.output)
+                self.assertEqual(self.exit_code, 3)
+                self.assertIn(f"transaction_type_id={left}", text)
+                self.assertNotIn(f"transaction_type_id={clean}:", text)
+
+    def test_a_run_that_reads_posts_keeps_its_behaviour(self):
+        self.arrange()
+        self.bot.add(*[post(ppsm=130_000, match="no_match") for _ in range(5)])
+        with self.assertLogs(level="WARNING"):
+            self.run_batch()
+        self.assertEqual(self.exit_code, 3)
+        self.assertEqual(sum(k[0].startswith("h3_9:posts-") for k in self.prop.rows()), 11)
 
 
 class EmptyInputTests(BatchCase):
