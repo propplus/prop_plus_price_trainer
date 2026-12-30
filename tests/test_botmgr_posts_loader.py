@@ -27,7 +27,9 @@ MONTH = "2026-12-01"
 POINT_A, POINT_B = base.POINT_A, base.POINT_B
 # Another h3_9 cell inside POINT_A's h3_8 cell.
 NEAR_A = (13.7563, 100.5038)
-ADMIN = {POINT_A: (100101, 1001, 10), NEAR_A: (100101, 1001, 10), POINT_B: (200202, 2002, 10)}
+FAR = (18.79, 98.98)  # another province
+ADMIN = {POINT_A: (100101, 1001, 10), NEAR_A: (100101, 1001, 10), POINT_B: (200202, 2002, 10),
+         FAR: (500101, 5001, 50)}
 
 
 class FixedClock(datetime):
@@ -160,6 +162,12 @@ class PropCursor(base.StatsCursor):
             super().execute(sql, params)
 
 
+def policy(table, name="micro_zone_reader_select", roles=(READER,), cmd="SELECT", qual="true",
+           kind="PERMISSIVE"):
+    """One row of `pg_policies`, as the check selects it."""
+    return (table, name, kind, list(roles), cmd, qual)
+
+
 class BotDb:
     """BotManager: three tables on SQLite plus what the permission check reads."""
 
@@ -173,7 +181,9 @@ class BotDb:
         self.respond = self.answer
         self.statements = []
         self.privileges = set(TABLES)
-        self.policies = [(t, "micro_zone_reader_select", [READER], "SELECT") for t in TABLES]
+        self.current_user = READER
+        self.member_of = [READER]  # roles whose privileges `current_user` has
+        self.policies = [policy(t) for t in TABLES]
         self.db = sqlite3.connect(":memory:")
         self.db.execute("ATTACH ':memory:' AS public")
         self.columns = [k for k in post() if k != "match"]
@@ -197,8 +207,12 @@ class BotDb:
         self.events.append(("bot", flat))
         if "has_table_privilege" in sql:
             return [(params[0].removeprefix("public.") in self.privileges,)]
+        if "pg_has_role" in sql:
+            return [(role,) for role in self.member_of]
         if "pg_policies" in sql:
             return self.policies
+        if flat == "SELECT current_user":
+            return [(self.current_user,)]
         if flat.startswith("SET "):
             return []
         cur = self.db.execute(to_sqlite(sql),
@@ -249,7 +263,13 @@ class BatchCase(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch("psycopg.connect", self.connect), \
                 mock.patch.object(mz, "datetime", FixedClock):
-            mz.main(list(argv))
+            try:
+                mz.main(list(argv))
+                self.exit_code = 0
+            except SystemExit as stop:
+                if stop.code != 3:  # 3: stats committed, some old rows kept
+                    raise
+                self.exit_code = stop.code
         return self.prop.rows()
 
     def province(self, rows, ptype=1, tx=1):
@@ -479,10 +499,10 @@ class RangeOrderTests(BatchCase):
 
 
 class PermissionTests(BatchCase):
-    def assert_refused(self, table):
+    def assert_refused(self, pattern):
         self.prop.listing_rows = [listed() for _ in range(3)]
         self.prop.backfill_rows = [("11111111-1111-1111-1111-111111111111", *POINT_A)]
-        with self.assertRaisesRegex(RuntimeError, rf"public\.{table}\b"):
+        with self.assertRaisesRegex(RuntimeError, pattern):
             self.run_batch()
         self.assertEqual(self.prop.writes(), [])
         self.assertEqual(self.prop.rows(), {})
@@ -495,29 +515,187 @@ class PermissionTests(BatchCase):
             with self.subTest(table=table):
                 self.fresh()
                 self.bot.privileges.remove(table)
-                self.assert_refused(table)
+                self.assert_refused(rf"public\.{table}\b")
 
     def test_a_missing_or_unsuitable_policy_names_the_table(self):
         unsuitable = {
             "absent": None,
-            "for another role": ("micro_zone_reader_select", ["authenticated"], "SELECT"),
-            "not for SELECT": ("micro_zone_reader_select", [READER], "ALL"),
-            "another name": ("service_role_read", [READER], "SELECT"),
+            "for another role": dict(roles=["authenticated"]),
+            "not for SELECT": dict(cmd="ALL"),
+            "another name": dict(name="service_role_read"),
+            "restrictive": dict(kind="RESTRICTIVE"),
         }
         for table in TABLES:
-            for case, policy in unsuitable.items():
+            for case, change in unsuitable.items():
                 with self.subTest(table=table, case=case):
                     self.fresh()
                     self.bot.policies = [p for p in self.bot.policies if p[0] != table]
-                    if policy:
-                        self.bot.policies.append((table, *policy))
-                    self.assert_refused(table)
+                    if change is not None:
+                        self.bot.policies.append(policy(table, **change))
+                    self.assert_refused(rf"public\.{table}\b")
 
     def test_a_policy_shared_with_other_roles_counts(self):
-        self.bot.policies = [(t, name, ["someone", *roles], cmd)
-                             for t, name, roles, cmd in self.bot.policies]
+        self.bot.policies = [policy(t, roles=["someone", READER]) for t in TABLES]
         self.bot.add(*[post() for _ in range(5)])
         self.assertEqual(self.province(self.run_batch())["botmgr_sample_size"], 5)
+
+    def test_any_role_but_the_reader_is_refused(self):
+        # With every grant and policy in place: RLS gives such a role 0 rows and no error.
+        for role in ("propplus_location_rag_reader", "postgres", "member_of_the_reader"):
+            with self.subTest(role=role):
+                self.fresh()
+                self.bot.current_user = role
+                self.bot.member_of = [role, READER]
+                self.assert_refused(rf"{role}.*{READER}")
+
+    def test_the_wrong_role_changes_no_stored_row(self):
+        self.prop.listing_rows = [listed() for _ in range(3)]
+        self.bot.add(*[post(ppsm=140_000, point=POINT_B) for _ in range(5)])
+        before = self.run_batch()
+        self.prop.log.clear()
+        self.bot.db.execute("DELETE FROM public.posts")  # what such a role would read
+        self.bot.current_user = "propplus_location_rag_reader"
+        with self.assertRaisesRegex(RuntimeError, READER):
+            self.run_batch("--force-delete")
+        self.assertEqual(self.prop.writes(), [])
+        self.assertEqual(self.prop.rows(), before)
+
+    def test_a_reader_policy_narrower_than_true_names_the_table(self):
+        # None: a policy written without USING.
+        for table in TABLES:
+            for qual in ("(post_status = 'active'::text)", "false", None):
+                with self.subTest(table=table, qual=qual):
+                    self.fresh()
+                    self.bot.policies = [policy(t, qual=qual if t == table else "true")
+                                         for t in TABLES]
+                    self.assert_refused(rf"public\.{table}\b")
+
+    def test_another_policy_that_narrows_the_reader_is_refused(self):
+        narrow = "(user_id = auth.uid())"
+        cases = {
+            "restrictive for everyone": dict(roles=["public"], kind="RESTRICTIVE"),
+            "restrictive FOR ALL": dict(roles=["public"], cmd="ALL", kind="RESTRICTIVE"),
+            "restrictive to the reader": dict(kind="RESTRICTIVE"),
+            "restrictive to a role it inherits": dict(roles=["readers"], kind="RESTRICTIVE"),
+            "second reader policy": dict(),
+            "reader policy FOR ALL": dict(cmd="ALL"),
+        }
+        for table in TABLES:
+            for case, change in cases.items():
+                with self.subTest(table=table, case=case):
+                    self.fresh()
+                    self.bot.member_of = [READER, "readers"]
+                    self.bot.policies.append(
+                        policy(table, name="extra", qual=narrow, **change))
+                    self.assert_refused(rf"extra.*public\.{table}\b")
+
+    def test_policies_that_cannot_narrow_the_reader_are_accepted(self):
+        narrow = "(user_id = auth.uid())"
+        for table in TABLES:
+            self.bot.policies += [
+                # BotManager's own policies: permissive ones are OR-ed with the reader's.
+                policy(table, "Users can view own posts", ["public"], qual=narrow),
+                policy(table, "service", ["public"], cmd="ALL", qual=narrow),
+                policy(table, "matches", ["authenticated"], qual="false"),
+                # Restrictive, but not on this role's SELECT.
+                policy(table, "no_insert", ["public"], cmd="INSERT", qual=None,
+                       kind="RESTRICTIVE"),
+                policy(table, "no_update", ["public"], cmd="UPDATE", qual="false",
+                       kind="RESTRICTIVE"),
+                policy(table, "no_delete", ["public"], cmd="DELETE", qual="false",
+                       kind="RESTRICTIVE"),
+                policy(table, "not_ours", ["authenticated"], qual="false", kind="RESTRICTIVE"),
+                # Restrictive, on SELECT, and hiding nothing.
+                policy(table, "all_rows", ["public"], kind="RESTRICTIVE"),
+                policy(table, "check_only", ["public"], cmd="ALL", qual=None,
+                       kind="RESTRICTIVE"),
+            ]
+        self.bot.add(*[post() for _ in range(5)])
+        self.assertEqual(self.province(self.run_batch())["botmgr_sample_size"], 5)
+
+
+class PostLossTests(BatchCase):
+    """A month that holds posts, then a run that would write none."""
+
+    def setUp(self):
+        super().setUp()
+        self.prop.listing_rows = [listed() for _ in range(3)]
+        self.bot.add(*[post(ppsm=140_000) for _ in range(5)],
+                     *[post(ppsm=130_000, point=POINT_B) for _ in range(5)])
+        self.before = self.run_batch()
+        self.prop.log.clear()
+        self.prop.backfill_rows = [("11111111-1111-1111-1111-111111111111", *POINT_A)]
+
+    def lose_posts(self, *replacements):
+        self.bot.db.execute("DELETE FROM public.posts")
+        self.bot.add(*replacements)
+
+    def test_it_stops_before_anything_is_written(self):
+        losses = {
+            "none read": [],
+            "all copies of listings": [post(match="likely_duplicate")],
+            "all out of bounds": [post(ppsm=2_000_000)],
+            "too few for a row": [post(point=FAR) for _ in range(2)],
+        }
+        for case, replacements in losses.items():
+            with self.subTest(case=case):
+                self.lose_posts(*replacements)
+                with self.assertRaisesRegex(RuntimeError, "--force-delete"):
+                    self.run_batch()
+                self.assertEqual(self.prop.writes(), [])  # the h3 backfill included
+                self.assertEqual(self.prop.rows(), self.before)
+                self.assertIsNone(self.prop.lock.holder)
+
+    def test_force_delete_writes_the_month_without_posts(self):
+        self.lose_posts()
+        rows = self.run_batch("--force-delete")
+        self.assertEqual(self.exit_code, 0)
+        self.assertEqual({r["botmgr_sample_size"] for r in rows.values()}, {0})
+        self.assertNotIn(("district:2002", 1, 1, MONTH), rows)
+        self.assertTrue([s for s in self.prop.writes() if "UPDATE public.properties" in s])
+
+    def test_one_surviving_post_row_is_not_a_total_loss(self):
+        self.lose_posts(*[post(ppsm=140_000) for _ in range(5)])
+        rows = self.run_batch()
+        self.assertEqual(self.province(rows)["botmgr_sample_size"], 5)
+
+    def test_skip_posts_is_not_stopped_and_leaves_rows_with_posts(self):
+        self.lose_posts()
+        for argv, bot in ((("--skip-posts",), True), ((), False)):
+            with self.subTest(argv=argv, bot=bot):
+                rows = self.run_batch(*argv, bot=bot)
+                holding = {k: r for k, r in self.before.items() if r["botmgr_sample_size"]}
+                self.assertTrue(holding)
+                self.assertEqual({k: rows[k] for k in holding}, holding)
+
+    def test_posts_of_another_month_do_not_stop_the_run(self):
+        self.prop.db.execute("UPDATE public.micro_zone_stats SET stat_month = '2026-11-01'")
+        self.prop.db.commit()
+        self.lose_posts()
+        rows = self.run_batch()
+        self.assertEqual(self.province(rows)["botmgr_sample_size"], 0)
+
+    def test_a_pair_that_loses_over_half_its_post_samples_is_warned_about(self):
+        def sale(n):
+            return [post(ppsm=140_000, match="no_match") for _ in range(n)]
+
+        def rent(n):
+            return [post(category="renting", price=15_000, match="no_match") for _ in range(n)]
+
+        # A province, district, subdistrict and two cell rows each count every post.
+        self.lose_posts(*sale(10), *rent(12))
+        self.run_batch("--force-delete")
+        self.lose_posts(*sale(5), *rent(12))
+        with self.assertNoLogs(level="WARNING"):
+            self.run_batch()  # exactly half
+        self.lose_posts(*sale(5), *rent(5))
+        with self.assertLogs(level="WARNING") as logs:
+            rows = self.run_batch()
+        text = "\n".join(logs.output)
+        self.assertRegex(text, r"property_type_id=1 transaction_type_id=2.*\b60\b.*\b25\b")
+        self.assertNotIn("transaction_type_id=1", text)
+        self.assertNotIn("secret", text)
+        self.assertEqual(self.province(rows, tx=2)["botmgr_sample_size"], 5)  # still written
 
 
 class EmptyInputTests(BatchCase):
@@ -789,6 +967,7 @@ class ProtectionTests(BatchCase):
                     rows = self.run_batch(*argv, bot=bot)
                 self.assertEqual(self.old(rows), 11)
                 self.assertEqual(len(rows), 16)  # the 5 new rows are still written
+                self.assertEqual(self.exit_code, 3)
                 text = "\n".join(logs.output)
                 self.assertRegex(text, r"property_type_id=1 transaction_type_id=1.*\b5\b.*\b11\b")
                 self.assertNotIn("secret", text)
@@ -796,6 +975,25 @@ class ProtectionTests(BatchCase):
     def test_exactly_half_deletes(self):
         self.seed(10)
         self.assertEqual(self.old(self.run_batch()), 0)
+        self.assertEqual(self.exit_code, 0)
+
+    def test_kept_rows_exit_3_after_the_commit_and_the_unlock(self):
+        self.seed(11)
+        self.seed(4, tx=2)
+        with self.assertRaises(SystemExit) as stopped, \
+                mock.patch.dict(os.environ, {"SUPABASE_DB_URL_SERVICE": PROP_URL}, clear=True), \
+                mock.patch("psycopg.connect", self.connect), \
+                mock.patch.object(mz, "datetime", FixedClock), \
+                self.assertLogs(level="WARNING"):
+            mz.main([])
+        self.assertEqual(stopped.exception.code, 3)
+        self.assertEqual(mz.EXIT_OLD_ROWS_KEPT, 3)
+        trail = [sql or kind for kind, sql, _ in self.prop.log]
+        last_write = max(i for i, sql in enumerate(trail) if "micro_zone_stats" in sql)
+        self.assertIn("commit", trail[last_write:])
+        self.assertNotIn("rollback", trail[last_write:trail.index("commit", last_write)])
+        self.assertIsNone(self.prop.lock.holder)
+        self.assertIn(("province:10", 1, 1, MONTH), self.prop.rows())
 
     def test_the_count_is_taken_before_this_runs_rows_are_added(self):
         self.seed(9)
@@ -822,13 +1020,16 @@ class ProtectionTests(BatchCase):
         self.seed(4, tx=2)
         rows = self.run_batch("--force-delete")
         self.assertEqual((self.old(rows), self.old(rows, tx=2), len(rows)), (0, 0, 5))
+        self.assertEqual(self.exit_code, 0)
 
     def test_an_empty_result_keeps_the_month_unless_forced(self):
         self.prop.listing_rows = []
         self.seed(2)
         with self.assertLogs(level="WARNING"):
             self.assertEqual(self.old(self.run_batch()), 2)
+        self.assertEqual(self.exit_code, 3)
         self.assertEqual(self.run_batch("--force-delete"), {})
+        self.assertEqual(self.exit_code, 0)
 
 
 if __name__ == "__main__":

@@ -30,6 +30,11 @@ _STORED_COUNTS = """
     SELECT property_type_id, transaction_type_id, count(*) FROM public.micro_zone_stats
      WHERE stat_month = %(stat_month)s GROUP BY 1, 2
 """
+_STORED_POST_SAMPLES = """
+    SELECT property_type_id, transaction_type_id, sum(botmgr_sample_size)
+      FROM public.micro_zone_stats
+     WHERE stat_month = %(stat_month)s AND botmgr_sample_size > 0 GROUP BY 1, 2
+"""
 _STATS_DELETE_STALE = """
     DELETE FROM public.micro_zone_stats AS s
      WHERE s.stat_month = %(stat_month)s
@@ -46,6 +51,38 @@ _STATS_DELETE_STALE = """
 """
 
 
+def check_post_loss(
+    conn: Any, rows: list[dict[str, Any]], stat_month: date, *, force_delete: bool = False
+) -> None:
+    """For a run that read posts, before its first write of any kind.
+
+    Such a run overwrites and deletes rows that hold posts. Where the month has
+    them and `rows` holds no post at all, that is taken for a broken read and
+    refused unless `force_delete`. A pair that keeps under half its post samples
+    is only warned about: posts do leave the market, and one quiet segment must
+    not stop the whole batch.
+    """
+    with conn.cursor() as cur:
+        cur.execute(_STORED_POST_SAMPLES, {"stat_month": stat_month})
+        stored = cur.fetchall()
+    new: Counter = Counter()
+    for r in rows:
+        new[r["property_type_id"], r["transaction_type_id"]] += r["botmgr_sample_size"]
+    for property_type_id, transaction_type_id, old in sorted(stored):
+        count = new[property_type_id, transaction_type_id]
+        if count * 2 < old:
+            log.warning(
+                "property_type_id=%d transaction_type_id=%d: post samples summed over the "
+                "month's rows fall from %d to %d, under 50%%: check the BotManager read",
+                property_type_id, transaction_type_id, old, count,
+            )
+    if stored and not any(new.values()) and not force_delete:
+        raise RuntimeError(
+            f"{stat_month} has rows built from posts and this run has none: nothing written. "
+            "Check the BotManager read, or pass --force-delete if the posts really are gone"
+        )
+
+
 def write_stats(
     conn: Any,
     rows: list[dict[str, Any]],
@@ -53,16 +90,19 @@ def write_stats(
     *,
     read_posts: bool,
     force_delete: bool = False,
-) -> None:
+) -> bool:
     """Make `rows` the month's stats, inside the caller's transaction.
 
     A (property type, transaction type) pair with fewer than half as many new
     rows as stored ones keeps all of them unless `force_delete`: that is far
-    more likely a broken or partial read than a change in the market.
+    more likely a broken or partial read than a change in the market. Returns
+    True if any pair's rows were kept that way, so the month mixes new and old
+    rows.
     """
     new = Counter((r["property_type_id"], r["transaction_type_id"]) for r in rows)
     keys = {column: [row[column] for row in rows] for column in STAT_COLUMNS[:3]}
     deleted = 0
+    kept_old = False
     with conn.cursor() as cur:
         # Counted before the upsert, or this run's own rows would pad the stored ones.
         cur.execute(_STORED_COUNTS, {"stat_month": stat_month})
@@ -79,6 +119,7 @@ def write_stats(
                     "under 50%%, so none of this pair's rows are deleted (--force-delete overrides)",
                     property_type_id, transaction_type_id, count, old,
                 )
+                kept_old = True
                 continue
             cur.execute(_STATS_DELETE_STALE, {
                 "stat_month": stat_month, "read_posts": read_posts,
@@ -87,3 +128,4 @@ def write_stats(
             })
             deleted += cur.rowcount
     log.info("%d stale stat rows deleted", deleted)
+    return kept_old

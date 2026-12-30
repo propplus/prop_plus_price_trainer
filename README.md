@@ -31,6 +31,24 @@ pip install -e .
 python -m src.train --lookback-days 180
 ```
 
+## Micro-Zone batch
+
+```bash
+python -m src.micro_zone_batch
+```
+
+Posts are read only when `BOT_MGR_DB_URL_READONLY` is set, and only as
+`propplus_micro_zone_reader` with its `USING (true)` policies. A run that read
+posts and has none, in a month that already has rows built from posts, writes
+nothing. `--force-delete` overrides that and the 50% delete guard.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | Done: the month's stats are the new ones. A `--skip-posts` run leaves rows that hold posts as they were. |
+| 1 | An error or a refusal, named in the log. No stats were committed; `h3_res*` backfill batches that had already committed stay. |
+| 2 | Bad arguments: nothing was connected to. |
+| 3 | The new stats are committed, but some property and transaction type had under half as many new rows as stored ones, so none of its old rows were deleted. The month mixes new and old rows: check the log. |
+
 ## Docker
 
 ```bash

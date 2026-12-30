@@ -7,6 +7,10 @@ SUPABASE_DB_URL_SERVICE. Rules: PropPlus
 `docs/epics/micro-zone/design-rev3.1.md` §1.1, §3.3, §3.5 and `spec.md` Decisions.
 
     uv run python -m src.micro_zone_batch --window-months 6 --shrinkage-k 15 --post-weight 0.7
+
+Exit status: 0 done; 1 an error or a refusal (see the log); 2 bad arguments;
+3 (`EXIT_OLD_ROWS_KEPT`) the new stats are committed, but the 50% guard kept old
+rows of some pair, so the month mixes new and old rows.
 """
 
 from __future__ import annotations
@@ -28,7 +32,7 @@ import psycopg
 
 from . import botmgr_posts_loader, micro_zone_lock
 from .micro_zone_sample import BANGKOK, Listing, effective_size, local_date, weighted_median
-from .micro_zone_stats_writer import STAT_COLUMNS, write_stats
+from .micro_zone_stats_writer import STAT_COLUMNS, check_post_loss, write_stats
 
 log = logging.getLogger("micro_zone_batch")
 
@@ -53,6 +57,8 @@ N_MIN = 3.0
 POST_WEIGHT = 0.7  # a listing weighs 1.0
 # Under 20 samples a 5% tail is less than one row, so there is nothing to trim.
 TRIM_MIN_SAMPLES = 20
+# The stats are committed, but the month still holds rows from an earlier run.
+EXIT_OLD_ROWS_KEPT = 3
 
 
 def within_bounds(x: Listing) -> bool:
@@ -466,14 +472,14 @@ def run_batch(
     bot_mgr_url: str | None = None,  # None = posts are not read
     post_weight: float = POST_WEIGHT,
     force_delete: bool = False,
-) -> None:
+) -> bool:
+    """Returns True if old rows of the month were kept beside the new ones."""
     with micro_zone_lock.run_lock(conn):
         # All of BotManager is read, and its access checked, before PropPlus is written.
         posts = None
         if bot_mgr_url:
             window = sample_window(as_of, window_months)
             posts = botmgr_posts_loader.read_posts(bot_mgr_url, *window)
-        log.info("h3 backfill: %d properties", backfill_h3(conn, batch_size))
         listings = load_listings(conn, as_of, window_months)
         kept = []
         if posts is not None:
@@ -484,12 +490,19 @@ def run_batch(
             listings, as_of, posts=kept, post_weight=post_weight,
             window_months=window_months, shrinkage_k=shrinkage_k,
         )
+        stat_month = as_of.replace(day=1)
+        if posts is not None:
+            check_post_loss(conn, rows, stat_month, force_delete=force_delete)
+        # The first write of the run, so that a refusal above leaves nothing behind.
+        # `compute` takes its cells from the coordinates, not from these columns.
+        log.info("h3 backfill: %d properties", backfill_h3(conn, batch_size))
         micro_zone_lock.assert_held(conn)
         write_zones(conn, zones)
-        write_stats(conn, rows, as_of.replace(day=1),
-                    read_posts=posts is not None, force_delete=force_delete)
+        kept_old = write_stats(conn, rows, stat_month,
+                               read_posts=posts is not None, force_delete=force_delete)
         conn.commit()
     log.info("%d listings -> %d zones, %d stat rows", len(listings), len(zones), len(rows))
+    return kept_old
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -513,7 +526,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--skip-posts", action="store_true",
                         help="use PropPlus listings only; BotManager is not contacted")
     parser.add_argument("--force-delete", action="store_true",
-                        help="delete stale rows even when a type has under half its stored rows")
+                        help="delete stale rows even when a type has under half its stored "
+                             "rows, and replace a month built with posts by one without any")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -525,7 +539,7 @@ def main(argv: list[str] | None = None) -> None:
         log.info("BotManager posts are not read in this run")
     # No server-side prepared statements: they break on a transaction pooler.
     with psycopg.connect(url, prepare_threshold=None) as conn:
-        run_batch(
+        kept_old = run_batch(
             conn,
             datetime.now(BANGKOK).date(),
             window_months=args.window_months,
@@ -535,6 +549,9 @@ def main(argv: list[str] | None = None) -> None:
             post_weight=args.post_weight,
             force_delete=args.force_delete,
         )
+    if kept_old:
+        log.warning("exit status %d: this month's stats mix new and old rows", EXIT_OLD_ROWS_KEPT)
+        raise SystemExit(EXIT_OLD_ROWS_KEPT)
 
 
 if __name__ == "__main__":

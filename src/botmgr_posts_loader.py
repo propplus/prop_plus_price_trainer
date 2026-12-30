@@ -44,32 +44,50 @@ _POSTS_SELECT = """
 
 
 def _check_access(cur: Any) -> None:
-    """Fail unless the reader role can really read all three tables.
+    """Fail unless this session is the reader role and sees every row of all three tables.
 
-    Without its own policy RLS returns no rows and no error, so the privilege
-    alone proves nothing.
+    RLS raises no error for a row a role may not see, it returns fewer rows, and
+    the batch would take those posts for gone. So the privilege and the name of a
+    policy prove nothing: the role and the policy conditions are checked too.
     """
-    missing = []
+    cur.execute("SELECT current_user")
+    role = cur.fetchone()[0]
+    if role != READER_ROLE:
+        raise RuntimeError(
+            f"BOT_MGR_DB_URL_READONLY runs as {role}, not {READER_ROLE}: nothing read or written"
+        )
+    problems = []
     for table in TABLES:
         cur.execute("SELECT has_table_privilege(current_user, %s, 'SELECT')", (f"public.{table}",))
         if not cur.fetchone()[0]:
-            missing.append(f"SELECT privilege on public.{table}")
+            problems.append(f"missing SELECT privilege on public.{table}")
+    # The roles whose policies RLS applies to this session, besides `public`.
+    cur.execute("SELECT rolname FROM pg_roles WHERE pg_has_role(current_user, oid, 'USAGE')")
+    applying = {"public", *(name for (name,) in cur.fetchall())}
     cur.execute(
-        "SELECT tablename, policyname, roles::text[], cmd FROM pg_policies "
+        "SELECT tablename, policyname, permissive, roles::text[], cmd, qual FROM pg_policies "
         "WHERE schemaname = 'public'"
     )
-    covered = {
-        table
-        for table, policy, roles, cmd in cur.fetchall()
-        if policy == POLICY and cmd == "SELECT" and READER_ROLE in roles
-    }
-    missing += [
-        f"policy {POLICY} (FOR SELECT TO {READER_ROLE}) on public.{table}"
+    covered = set()
+    for table, policy, kind, roles, cmd, qual in cur.fetchall():
+        if table not in TABLES or cmd not in ("SELECT", "ALL"):
+            continue
+        own = READER_ROLE in roles
+        if own and (policy, kind, cmd, qual) == (POLICY, "PERMISSIVE", "SELECT", "true"):
+            covered.add(table)
+        # Permissive policies are OR-ed, so one for `public` takes nothing away
+        # from the reader's own. A restrictive one is AND-ed with it. No USING
+        # condition (None) restricts nothing.
+        restricts = kind == "RESTRICTIVE" and not applying.isdisjoint(roles)
+        if (own or restricts) and qual not in (None, "true"):
+            problems.append(f"policy {policy} on public.{table} is not USING (true)")
+    problems += [
+        f"missing policy {POLICY} (FOR SELECT TO {READER_ROLE} USING (true)) on public.{table}"
         for table in TABLES
         if table not in covered
     ]
-    if missing:
-        raise RuntimeError("BotManager access is incomplete, missing " + "; ".join(missing))
+    if problems:
+        raise RuntimeError("BotManager access is incomplete: " + "; ".join(problems))
 
 
 def _to_post(row: tuple) -> tuple[Listing, str | None] | None:
