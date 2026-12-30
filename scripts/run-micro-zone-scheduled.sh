@@ -14,6 +14,10 @@
 # repo root as the env file unless UV_ENV_FILE names another. A variable that is
 # already set, even to nothing, wins over the file.
 set -euo pipefail
+# No tracing, however it was asked for: a trace prints uv's answer below, which
+# can quote a line of the env file. It also takes xtrace out of an inherited
+# SHELLOPTS, so the shells this one starts do not trace either.
+set +x
 
 cd "$(dirname "$0")/.."
 

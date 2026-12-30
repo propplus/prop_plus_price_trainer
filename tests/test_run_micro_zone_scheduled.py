@@ -233,6 +233,27 @@ class PostsUrlTests(RunnerCase):
                     self.assertIn("env file", done.stderr)
                     self.assert_url_not_printed(done)
 
+    def test_tracing_the_script_does_not_print_the_url(self):
+        # `bash -x`, and xtrace inherited through SHELLOPTS, which child shells take too.
+        traced = {"bash -x": {"bash": ("bash", "-x")},
+                  "SHELLOPTS": {"extra": {"SHELLOPTS": "xtrace"}}}
+        unparsable = f"{VAR}={POSTS_URL.replace('@', ' x@')}\n"
+        for way, options in traced.items():
+            with self.subTest(way=way, case="a URL line uv cannot parse"):
+                self.env_file(unparsable)
+                done = self.run_script(self.stub(), url=None, **options)
+                self.assertRegex(done.stderr, r"(?m)^\++ set ")  # tracing was on
+                self.assert_url_not_printed(done)
+                self.assert_refused(done, 1)
+            for source, text, url in (("env file", f"{VAR}='{POSTS_URL}'\n", None),
+                                      ("environment", "", POSTS_URL)):
+                with self.subTest(way=way, case=f"URL from the {source}"):
+                    self.env_file(text)
+                    done = self.run_script(self.stub(), url=url, **options)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(self.given_url(), POSTS_URL)
+                    self.assert_url_not_printed(done)
+
     def test_a_uv_that_cannot_run_starts_no_batch(self):
         done = self.run_script(self.stub(), extra={"UV_PYTHON": str(self.folder / "no-python")})
         self.assert_refused(done, 1)
