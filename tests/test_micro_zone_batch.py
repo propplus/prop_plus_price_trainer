@@ -1,4 +1,5 @@
 import random
+import sqlite3
 import unittest
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
@@ -344,6 +345,52 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(row["absorption_rate"], 0.25)  # 1 closed / 4 on market
         self.assertEqual(row["price_cut_rate"], 0.2)
         self.assertEqual(row["sample_size"], 4)  # the 400-day ones are not price samples
+
+
+class PriceCutQueryTests(unittest.TestCase):
+    """`price_cut` is decided in SQL, so run that clause itself (on SQLite)."""
+
+    def exists_clause(self):
+        sql = mz._LISTINGS_SELECT
+        start = sql.index("EXISTS (")
+        depth = 0
+        for end in range(sql.index("(", start), len(sql)):
+            depth += {"(": 1, ")": -1}.get(sql[end], 0)
+            if depth == 0:
+                return sql[start:end + 1].replace("%(since)s", ":since")
+
+    def test_only_a_reduction_within_6_months_of_the_run_counts(self):
+        conn = FakeConn(lambda sql, params: [])
+        mz.run_batch(conn, AS_OF)
+        (params,) = [p for _, sql, p in conn.log if sql and "FROM public.listings" in sql]
+        since = params["since"]
+        self.assertEqual(since, datetime(2026, 6, 28, tzinfo=mz.BANGKOK))
+
+        # listing id -> (old price, new price, changed at)
+        history = {
+            "cut": (100, 90, since + timedelta(days=30)),
+            "cut on the first day": (100, 90, since),
+            "cut too long ago": (100, 90, since - timedelta(seconds=1)),
+            "raised": (90, 100, since + timedelta(days=30)),
+            "first price": (None, 100, since + timedelta(days=30)),
+            "never changed": None,
+        }
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("ATTACH ':memory:' AS public")
+        db.execute("CREATE TABLE public.listing_price_history "
+                   "(listing_id TEXT, old_price REAL, new_price REAL, changed_at TEXT)")
+        db.execute("CREATE TABLE l (id TEXT)")
+        for listing_id, change in history.items():
+            db.execute("INSERT INTO l VALUES (?)", (listing_id,))
+            if change:
+                old, new, at = change
+                db.execute("INSERT INTO public.listing_price_history VALUES (?, ?, ?, ?)",
+                           (listing_id, old, new, at.isoformat()))
+
+        found = db.execute(f"SELECT l.id, {self.exists_clause()} FROM l",
+                           {"since": since.isoformat()})
+        self.assertEqual({i for i, cut in found if cut}, {"cut", "cut on the first day"})
 
 
 class RunTests(unittest.TestCase):
